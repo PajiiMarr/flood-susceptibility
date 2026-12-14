@@ -73,15 +73,15 @@ const API_BASE_URL =
 const EXPECTED_METADATA = {
   width: 5923,
   height: 7300,
-  originX: 121.8974428826064, // Changed
-  originY: 7.5137934345726016, // Changed
-  pixelSizeX: 8.983152841195215e-5, // Matches
-  pixelSizeY: 8.983152841195215e-5, // Matches
+  originX: 121.8974428826064,
+  originY: 7.5137934345726016,
+  pixelSizeX: 8.983152841195215e-5,
+  pixelSizeY: 8.983152841195215e-5,
 };
 
 const EMPTY_METADATA = {
   eventName: "",
-  eventDate: undefined, // JS Date from the calendar picker
+  eventDate: undefined,
   rainfallDetails: "",
   affectedBarangays: "",
   affectedFamilies: "",
@@ -105,14 +105,9 @@ async function validateTiffMetadata(file) {
     const origin = image.getOrigin();
     const resolution = image.getResolution();
 
-    if (width !== EXPECTED_METADATA.width)
-      throw new Error(
-        `Width mismatch: Expected ${EXPECTED_METADATA.width}, got ${width}`,
-      );
+    if (width !== EXPECTED_METADATA.width) throw new Error(`Width mismatch.`);
     if (height !== EXPECTED_METADATA.height)
-      throw new Error(
-        `Height mismatch: Expected ${EXPECTED_METADATA.height}, got ${height}`,
-      );
+      throw new Error(`Height mismatch.`);
     if (Math.abs(origin[0] - EXPECTED_METADATA.originX) > 1e-6)
       throw new Error(`Origin X mismatch.`);
     if (Math.abs(origin[1] - EXPECTED_METADATA.originY) > 1e-6)
@@ -128,10 +123,8 @@ async function validateTiffMetadata(file) {
   }
 }
 
-// Prefer the event's own date; fall back to upload date
 function formatEventDate(event) {
   if (event.month && event.year) {
-    // Day is only shown when stored (older events have none)
     const opts = event.day
       ? { month: "long", day: "numeric", year: "numeric" }
       : { month: "long", year: "numeric" };
@@ -159,6 +152,11 @@ export default function FloodEventsPage() {
   const [successMsg, setSuccessMsg] = useState("");
   const [currentUser, setCurrentUser] = useState(null);
   const [isUserLoading, setIsUserLoading] = useState(true);
+
+  // Retraining Log States
+  const [retrainStatus, setRetrainStatus] = useState(null);
+  const [retrainEventKey, setRetrainEventKey] = useState("");
+  const [retrainLogs, setRetrainLogs] = useState([]);
 
   const [files, setFiles] = useState({
     floodMap: { file: null, status: "idle", message: "" },
@@ -204,6 +202,51 @@ export default function FloodEventsPage() {
   useEffect(() => {
     fetchEvents();
   }, []);
+
+  // SSE Listener for Live Terminal Logs
+  useEffect(() => {
+    if (!retrainEventKey) return;
+
+    const eventSource = new EventSource(
+      `${API_BASE_URL}/api/events/logs/${retrainEventKey}`,
+    );
+
+    eventSource.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+
+      if (data.log) {
+        setRetrainLogs((prev) => [...prev, data.log]);
+      }
+      if (data.status) {
+        setRetrainStatus(data.status);
+        if (data.status === "done") {
+          toast.success("Retraining complete! Map rasters updated.");
+          eventSource.close();
+          setTimeout(() => {
+            setRetrainEventKey("");
+            setRetrainLogs([]);
+          }, 3000);
+          fetchEvents();
+        } else if (data.status.startsWith("Failed")) {
+          toast.error(`Retraining failed: ${data.status}`);
+          eventSource.close();
+        }
+      }
+    };
+
+    eventSource.onerror = () => {
+      console.error("SSE connection lost");
+      eventSource.close();
+    };
+
+    return () => eventSource.close();
+  }, [retrainEventKey]);
+
+  // Auto-scroll terminal
+  useEffect(() => {
+    const logEnd = document.getElementById("log-end");
+    if (logEnd) logEnd.scrollIntoView({ behavior: "smooth" });
+  }, [retrainLogs]);
 
   const handleLogout = async () => {
     await supabase.auth.signOut();
@@ -255,8 +298,6 @@ export default function FloodEventsPage() {
     setIsSubmitting(true);
     setSubmitError("");
     setSuccessMsg("");
-
-    // The API takes month / day / year as separate integers
     const d = metadata.eventDate;
 
     const formData = new FormData();
@@ -294,20 +335,20 @@ export default function FloodEventsPage() {
         diffDb: { file: null, status: "idle", message: "" },
         ndfi: { file: null, status: "idle", message: "" },
       });
-      fetchEvents();
       setIsUploadOpen(false);
+      fetchEvents();
+
+      setRetrainEventKey(data.event_key);
+      setRetrainStatus("queued");
+      setRetrainLogs(["[System] Connecting to server for training logs..."]);
 
       toast.success("Event data uploaded successfully!", {
-        description:
-          data.message || "Model retraining has started in the background.",
+        description: "Model retraining has started.",
       });
     } catch (error) {
       console.error(error);
       setSubmitError(error.message);
-
-      toast.error("Upload Failed", {
-        description: error.message,
-      });
+      toast.error("Upload Failed", { description: error.message });
     } finally {
       setIsSubmitting(false);
     }
@@ -338,9 +379,7 @@ export default function FloodEventsPage() {
                 <Button
                   type="button"
                   variant="outline"
-                  className={`w-full justify-start gap-2 font-normal ${
-                    metadata.eventDate ? "" : "text-muted-foreground"
-                  }`}
+                  className={`w-full justify-start gap-2 font-normal ${metadata.eventDate ? "" : "text-muted-foreground"}`}
                 >
                   <CalendarDays className="h-4 w-4" />
                   {metadata.eventDate
@@ -374,7 +413,7 @@ export default function FloodEventsPage() {
             <Textarea
               id="rainfallDetails"
               name="rainfallDetails"
-              placeholder="e.g., Actual amount of rainfall Accumulated volume of rainfall was 158.3mm as of 9 pm, October 27, 2022"
+              placeholder="e.g., Actual amount of rainfall..."
               value={metadata.rainfallDetails}
               onChange={handleInputChange}
               rows={2}
@@ -394,7 +433,6 @@ export default function FloodEventsPage() {
               id="affectedBarangays"
               name="affectedBarangays"
               type="number"
-              placeholder="e.g., 43"
               value={metadata.affectedBarangays}
               onChange={handleInputChange}
             />
@@ -405,7 +443,6 @@ export default function FloodEventsPage() {
               id="affectedFamilies"
               name="affectedFamilies"
               type="number"
-              placeholder="e.g., 21445"
               value={metadata.affectedFamilies}
               onChange={handleInputChange}
             />
@@ -416,7 +453,6 @@ export default function FloodEventsPage() {
               id="affectedIndividuals"
               name="affectedIndividuals"
               type="number"
-              placeholder="e.g., 94279"
               value={metadata.affectedIndividuals}
               onChange={handleInputChange}
             />
@@ -427,7 +463,6 @@ export default function FloodEventsPage() {
               id="casualties"
               name="casualties"
               type="number"
-              placeholder="e.g., 0"
               value={metadata.casualties}
               onChange={handleInputChange}
             />
@@ -440,7 +475,6 @@ export default function FloodEventsPage() {
               id="infrastructureDamages"
               name="infrastructureDamages"
               type="number"
-              placeholder="e.g., 82"
               value={metadata.infrastructureDamages}
               onChange={handleInputChange}
             />
@@ -460,7 +494,6 @@ export default function FloodEventsPage() {
               name="totalCostDamaged"
               type="number"
               step="0.01"
-              placeholder="e.g., 1159856000.00"
               value={metadata.totalCostDamaged}
               onChange={handleInputChange}
             />
@@ -472,7 +505,6 @@ export default function FloodEventsPage() {
               name="livestockDamages"
               type="number"
               step="0.01"
-              placeholder="e.g., 582300.00"
               value={metadata.livestockDamages}
               onChange={handleInputChange}
             />
@@ -484,7 +516,6 @@ export default function FloodEventsPage() {
               name="agriculturalDamages"
               type="number"
               step="0.01"
-              placeholder="e.g., 70470648.25"
               value={metadata.agriculturalDamages}
               onChange={handleInputChange}
             />
@@ -498,7 +529,6 @@ export default function FloodEventsPage() {
               name="powerSupplyDamages"
               type="number"
               step="0.01"
-              placeholder="e.g., 2082414.00"
               value={metadata.powerSupplyDamages}
               onChange={handleInputChange}
             />
@@ -508,7 +538,6 @@ export default function FloodEventsPage() {
             <Input
               id="houseDamagesDetails"
               name="houseDamagesDetails"
-              placeholder="e.g., Partially Damage: 2,462, Totally Damage: 943"
               value={metadata.houseDamagesDetails}
               onChange={handleInputChange}
             />
@@ -521,83 +550,41 @@ export default function FloodEventsPage() {
           Spatial Data (GeoTIFF)
         </h4>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          <div className="space-y-2">
-            <Label className="text-sm font-medium">1. Flood Map (.tif)</Label>
-            <Input
-              type="file"
-              accept=".tif,.tiff"
-              onChange={(e) => handleFileChange(e, "floodMap")}
-              className="cursor-pointer file:text-blue-600 file:bg-blue-50 hover:file:bg-blue-100 transition-colors"
-            />
-            {files.floodMap.status !== "idle" && (
-              <p
-                className={`text-xs flex items-center gap-1 mt-1 ${files.floodMap.status === "error" ? "text-red-500" : files.floodMap.status === "success" ? "text-green-600" : "text-slate-500"}`}
-              >
-                {files.floodMap.status === "validating" && (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                )}
-                {files.floodMap.status === "success" && (
-                  <CheckCircle2 className="h-3 w-3" />
-                )}
-                {files.floodMap.status === "error" && (
-                  <FileWarning className="h-3 w-3" />
-                )}
-                {files.floodMap.message}
-              </p>
-            )}
-          </div>
-          <div className="space-y-2">
-            <Label className="text-sm font-medium">
-              2. Difference DB (.tif)
-            </Label>
-            <Input
-              type="file"
-              accept=".tif,.tiff"
-              onChange={(e) => handleFileChange(e, "diffDb")}
-              className="cursor-pointer file:text-blue-600 file:bg-blue-50 hover:file:bg-blue-100 transition-colors"
-            />
-            {files.diffDb.status !== "idle" && (
-              <p
-                className={`text-xs flex items-center gap-1 mt-1 ${files.diffDb.status === "error" ? "text-red-500" : files.diffDb.status === "success" ? "text-green-600" : "text-slate-500"}`}
-              >
-                {files.diffDb.status === "validating" && (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                )}
-                {files.diffDb.status === "success" && (
-                  <CheckCircle2 className="h-3 w-3" />
-                )}
-                {files.diffDb.status === "error" && (
-                  <FileWarning className="h-3 w-3" />
-                )}
-                {files.diffDb.message}
-              </p>
-            )}
-          </div>
-          <div className="space-y-2">
-            <Label className="text-sm font-medium">3. NDFI (.tif)</Label>
-            <Input
-              type="file"
-              accept=".tif,.tiff"
-              onChange={(e) => handleFileChange(e, "ndfi")}
-              className="cursor-pointer file:text-blue-600 file:bg-blue-50 hover:file:bg-blue-100 transition-colors"
-            />
-            {files.ndfi.status !== "idle" && (
-              <p
-                className={`text-xs flex items-center gap-1 mt-1 ${files.ndfi.status === "error" ? "text-red-500" : files.ndfi.status === "success" ? "text-green-600" : "text-slate-500"}`}
-              >
-                {files.ndfi.status === "validating" && (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                )}
-                {files.ndfi.status === "success" && (
-                  <CheckCircle2 className="h-3 w-3" />
-                )}
-                {files.ndfi.status === "error" && (
-                  <FileWarning className="h-3 w-3" />
-                )}
-                {files.ndfi.message}
-              </p>
-            )}
-          </div>
+          {["floodMap", "diffDb", "ndfi"].map((type, idx) => (
+            <div key={type} className="space-y-2">
+              <Label className="text-sm font-medium">
+                {idx + 1}.{" "}
+                {type === "floodMap"
+                  ? "Flood Map"
+                  : type === "diffDb"
+                    ? "Difference DB"
+                    : "NDFI"}{" "}
+                (.tif)
+              </Label>
+              <Input
+                type="file"
+                accept=".tif,.tiff"
+                onChange={(e) => handleFileChange(e, type)}
+                className="cursor-pointer file:text-blue-600 file:bg-blue-50 hover:file:bg-blue-100 transition-colors"
+              />
+              {files[type].status !== "idle" && (
+                <p
+                  className={`text-xs flex items-center gap-1 mt-1 ${files[type].status === "error" ? "text-red-500" : files[type].status === "success" ? "text-green-600" : "text-slate-500"}`}
+                >
+                  {files[type].status === "validating" && (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  )}
+                  {files[type].status === "success" && (
+                    <CheckCircle2 className="h-3 w-3" />
+                  )}
+                  {files[type].status === "error" && (
+                    <FileWarning className="h-3 w-3" />
+                  )}
+                  {files[type].message}
+                </p>
+              )}
+            </div>
+          ))}
         </div>
       </div>
 
@@ -646,7 +633,7 @@ export default function FloodEventsPage() {
                   <SidebarMenuItem>
                     <SidebarMenuButton
                       onClick={() => navigate("/dashboard")}
-                      className="h-11 px-4 text-sm font-medium text-slate-300 transition-all duration-200 hover:bg-slate-800 hover:text-white"
+                      className="h-11 px-4 text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
                     >
                       <LayoutDashboard size={18} />
                       <span>Dashboard Overview</span>
@@ -656,7 +643,7 @@ export default function FloodEventsPage() {
                     <SidebarMenuButton
                       isActive={true}
                       onClick={() => navigate("/events")}
-                      className="h-11 px-4 text-sm font-medium bg-white text-slate-900 shadow-sm hover:bg-slate-100 hover:text-slate-900 transition-all duration-200"
+                      className="h-11 px-4 text-sm font-medium bg-white text-slate-900 shadow-sm hover:bg-slate-100 hover:text-slate-900"
                     >
                       <CalendarDays size={18} />
                       <span>Flood Events</span>
@@ -665,7 +652,7 @@ export default function FloodEventsPage() {
                   <SidebarMenuItem>
                     <SidebarMenuButton
                       onClick={() => navigate("/users")}
-                      className="h-11 px-4 text-sm font-medium text-slate-300 transition-all duration-200 hover:bg-slate-800 hover:text-white"
+                      className="h-11 px-4 text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
                     >
                       <Users size={18} />
                       <span>Users</span>
@@ -747,6 +734,35 @@ export default function FloodEventsPage() {
               </Button>
             </div>
           </header>
+
+          {retrainEventKey && (
+            <div className="bg-slate-900 border-b border-slate-700 p-4 px-6 sticky top-20 z-10 shadow-lg animate-in slide-in-from-top-4">
+              <div className="flex items-center gap-3 mb-2">
+                <Loader2 className="h-5 w-5 text-blue-400 animate-spin" />
+                <h3 className="text-sm font-semibold text-white">
+                  Training Pipeline for {retrainEventKey}
+                  <span className="ml-2 text-xs font-normal text-slate-400">
+                    Status: {retrainStatus || "Connecting..."}
+                  </span>
+                </h3>
+              </div>
+
+              <div className="bg-black/50 p-4 rounded-md h-48 overflow-y-auto font-mono text-xs text-green-400 border border-slate-700">
+                {retrainLogs.length === 0 ? (
+                  <span className="text-slate-500 italic">
+                    Waiting for logs...
+                  </span>
+                ) : (
+                  retrainLogs.map((log, i) => (
+                    <div key={i} className="whitespace-pre-wrap mb-1">
+                      {log}
+                    </div>
+                  ))
+                )}
+                <div id="log-end" />
+              </div>
+            </div>
+          )}
 
           <div className="p-4 sm:p-8 space-y-8 max-w-7xl mx-auto">
             <div>
