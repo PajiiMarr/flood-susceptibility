@@ -73,10 +73,10 @@ const API_BASE_URL =
 const EXPECTED_METADATA = {
   width: 5923,
   height: 7300,
-  originX: 121.89748658487044,
-  originY: 7.513799502621049,
-  pixelSizeX: 8.983152841195215e-5,
-  pixelSizeY: 8.983152841195215e-5,
+  originX: 121.8974428826064, // Changed
+  originY: 7.5137934345726016, // Changed
+  pixelSizeX: 8.983152841195215e-5, // Matches
+  pixelSizeY: 8.983152841195215e-5, // Matches
 };
 
 const EMPTY_METADATA = {
