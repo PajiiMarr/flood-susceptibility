@@ -7,6 +7,7 @@ import BaseLayerSwitcher, { BASE_LAYERS } from "./BaseLayerSwitcher";
 import { supabase } from "../lib/supabaseClient";
 import { MapContainer, TileLayer, useMap, useMapEvents } from "react-leaflet";
 import FsiModeControl from "./FsiModeControl";
+import Map3D from "./Map3D";
 
 // Leaflet & MarkerCluster (Imported exactly once)
 import L from "leaflet";
@@ -61,6 +62,8 @@ import {
   LogIn,
   CalendarDays,
   Crosshair,
+  Box,
+  Map as MapIcon,
 } from "lucide-react";
 
 import {
@@ -5340,6 +5343,9 @@ function FloodMap() {
   const isDesktop = useMediaQuery("(min-width: 1024px)");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [view3D, setView3D] = useState(false);
+  const [leafletMap, setLeafletMap] = useState(null);
+  const view3DStateRef = useRef(null);
   const mapAreaRef = useRef(null);
   const [mapWidth, setMapWidth] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth : 1200,
@@ -5695,6 +5701,58 @@ function FloodMap() {
     (selectedTypes.length === 0 ||
       selectedTypes.includes(EVACUATION_CENTER_TYPE));
 
+  // ---------- 3D view helpers ----------
+  const facilities3D = useMemo(() => {
+    if (!facilitiesVisible) return [];
+    const hidden = new Set(
+      effectiveHiddenFacilities.map((f) => `${f.lat},${f.lon}`),
+    );
+    return facilities.filter((f) => !hidden.has(`${f.lat},${f.lon}`));
+  }, [facilities, effectiveHiddenFacilities, facilitiesVisible]);
+
+  const evacCenters3D = useMemo(
+    () => (showEvacCenters ? evacuationCenters : []),
+    [showEvacCenters, evacuationCenters],
+  );
+
+  const facilityLookup3D = useCallback(
+    (p) => {
+      if (p.kind === "evac") {
+        const c = evacuationCenters.find((x) => x.name === p.name);
+        return c ? evacCenterToFacility(c) : null;
+      }
+      return (
+        facilities.find((f) => f.name === p.name && f.type === p.type) || null
+      );
+    },
+    [facilities, evacuationCenters],
+  );
+
+  const handle3DClick = useCallback(
+    (latlng) => {
+      if (mapMode === "pixel" || mapMode === "barangay") {
+        handleSearchSelect(latlng);
+      } else {
+        setSelectedFacility(null);
+        setOpenOverlay(null);
+        searchSelectRef.current?.(latlng);
+      }
+    },
+    [mapMode, handleSearchSelect],
+  );
+
+  const handleToggle3D = useCallback(() => {
+    setView3D((on) => {
+      if (on && leafletMap && view3DStateRef.current) {
+        const { lat, lng, zoom } = view3DStateRef.current;
+        leafletMap.setView([lat, lng], Math.max(3, Math.round(zoom)), {
+          animate: false,
+        });
+      }
+      return !on;
+    });
+  }, [leafletMap]);
+
   const facilitiesInSelectedBarangay = useMemo(() => {
     if (mapMode !== "barangay" || !selectedBarangay || !barangayData) return [];
 
@@ -5815,6 +5873,7 @@ function FloodMap() {
           "relative isolate flex-1 min-w-0 h-full",
           compact && "map-compact",
           showPeek && "has-peek",
+          view3D && "map-3d-active",
         )}
       >
         <style>{`
@@ -5824,6 +5883,12 @@ function FloodMap() {
           .search-item:last-child { border-bottom: none; }
           .search-item:hover { background: #f2f2f2; }
           .leaflet-tooltip { pointer-events: none !important; }
+          /* 3D mode: hide only Leaflet's map panes; legends/controls stay visible */
+          .map-3d-active .leaflet-pane,
+          .map-3d-active .leaflet-map-pane { visibility: hidden !important; pointer-events: none !important; }
+          .map-3d-active .leaflet-container { background: transparent !important; pointer-events: none !important; }
+          .map-3d-active .leaflet-control-container .leaflet-control { pointer-events: auto; }
+          .map-3d-active .zoom-controls { display: none !important; }
           .custom-cluster-icon { background: transparent !important; border: none !important; }
           .custom-cluster-icon div { background: transparent !important; border: none !important; }
           .marker-cluster { background: transparent !important; border: none !important; box-shadow: none !important; }
@@ -5864,6 +5929,7 @@ function FloodMap() {
         `}</style>
 
         <MapContainer
+          ref={setLeafletMap}
           center={position}
           zoom={10}
           minZoom={3}
@@ -5985,6 +6051,43 @@ function FloodMap() {
             setQgisOpen={setQgisOpen}
           />
         </MapContainer>
+
+        {view3D && (
+          <Map3D
+            leafletMap={leafletMap}
+            demUrl={QGIS_LAYER_CONFIGS.dem.path}
+            bottomOffset={showPeek ? PEEK_HEIGHT : 0}
+            baseLayer={BASE_LAYERS[baseLayer]}
+            barangayData={barangayData}
+            fsiVisible={fsiVisible}
+            facilities={facilities3D}
+            evacCenters={evacCenters3D}
+            facilityLookup={facilityLookup3D}
+            selectedBarangayName={selectedBarangay?.name || null}
+            onMapClick={handle3DClick}
+            onFacilityClick={setSelectedFacility}
+            onViewChange={(v) => {
+              view3DStateRef.current = v;
+            }}
+          />
+        )}
+
+        <Button
+          type="button"
+          variant="secondary"
+          onClick={handleToggle3D}
+          aria-pressed={view3D}
+          title={view3D ? "Switch to 2D map" : "Switch to 3D terrain"}
+          className="absolute left-1/2 -translate-x-1/2 z-[2000] h-10 gap-2 shadow-md bg-white/90 backdrop-blur hover:bg-white"
+          style={{ bottom: showPeek ? PEEK_HEIGHT + 12 : 16 }}
+        >
+          {view3D ? (
+            <MapIcon className="h-4 w-4" />
+          ) : (
+            <Box className="h-4 w-4" />
+          )}
+          {view3D ? "2D" : "3D"}
+        </Button>
 
         {isDesktop && !sidebarOpen && (
           <Button

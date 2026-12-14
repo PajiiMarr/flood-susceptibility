@@ -16,15 +16,15 @@ import UsersPage from "./components/admin/Users";
 
 function LandingPageWrapper() {
   const navigate = useNavigate();
-  return <LandingPage onEnterMap={() => navigate("/map")} />;
+  return <LandingPage onEnterMap={() => navigate("/")} />;
 }
 
 function LoginPageWrapper() {
   const navigate = useNavigate();
   return (
     <LoginPage
-      onLogin={() => navigate("/map")}
-      onNavigateHome={() => navigate("/")}
+      onLogin={() => navigate("/")}
+      onNavigateHome={() => navigate("/info")}
       onNavigateToRegister={() => navigate("/register")}
       onNavigateToForgotPassword={() => navigate("/forgot-password")}
     />
@@ -36,7 +36,7 @@ function ForgotPasswordWrapper() {
   return (
     <ForgotPassword
       onNavigateToLogin={() => navigate("/login")}
-      onNavigateHome={() => navigate("/")}
+      onNavigateHome={() => navigate("/info")}
     />
   );
 }
@@ -46,7 +46,7 @@ function RequestAccountWrapper() {
   return (
     <RequestAccount
       onNavigateToLogin={() => navigate("/login")}
-      onNavigateHome={() => navigate("/")}
+      onNavigateHome={() => navigate("/info")}
     />
   );
 }
@@ -56,14 +56,14 @@ function App() {
     <AuthProvider>
       <BrowserRouter>
         <Routes>
-          <Route path="/" element={<LandingPageWrapper />} />
+          <Route path="/" element={<FloodMap />} />
+          <Route path="/info" element={<LandingPageWrapper />} />
           <Route path="/login" element={<LoginPageWrapper />} />
           <Route path="/forgot-password" element={<ForgotPasswordWrapper />} />
 
           <Route path="/register" element={<RequestAccountWrapper />} />
 
           <Route path="/update-password" element={<UpdatePassword />} />
-          <Route path="/map" element={<FloodMap />} />
 
           <Route
             path="/dashboard"
