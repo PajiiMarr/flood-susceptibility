@@ -13,6 +13,7 @@ import { AuthProvider } from "@/contexts/AuthContext";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import FloodEventsPage from "./components/admin/FloodEventsPage";
 import UsersPage from "./components/admin/Users";
+import { TrainingLogProvider } from "./contexts/TrainingLogContext";
 
 function LandingPageWrapper() {
   const navigate = useNavigate();
@@ -55,6 +56,7 @@ function App() {
   return (
     <AuthProvider>
       <BrowserRouter>
+      <TrainingLogProvider>
         <Routes>
           <Route path="/" element={<FloodMap />} />
           <Route path="/info" element={<LandingPageWrapper />} />
@@ -93,6 +95,7 @@ function App() {
           />
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
+      </TrainingLogProvider>
       </BrowserRouter>
       <Toaster position="top-right" richColors />
     </AuthProvider>

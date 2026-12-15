@@ -15,9 +15,18 @@ import {
   FileWarning,
   Loader2,
   Users,
+  Home,
+  Coins,
+  Zap,
+  Beef,
+  Wheat,
+  HeartPulse,
+  Building2,
+  MapPin,
 } from "lucide-react";
 import { supabase } from "@/lib/supabaseClient";
 import * as geotiff from "geotiff";
+import { useTrainingLog } from "@/contexts/TrainingLogContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -140,8 +149,27 @@ function formatEventDate(event) {
   });
 }
 
+function formatNumber(val) {
+  if (val === null || val === undefined || val === "") return "N/A";
+  const num = Number(val);
+  if (Number.isNaN(num)) return String(val);
+  return num.toLocaleString();
+}
+
+function formatCurrency(val) {
+  if (val === null || val === undefined || val === "") return "N/A";
+  const num = Number(val);
+  if (Number.isNaN(num)) return String(val);
+  return `₱ ${num.toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
 export default function FloodEventsPage() {
   const navigate = useNavigate();
+  const { startTraining } = useTrainingLog();
+
   const [dbEvents, setDbEvents] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -153,10 +181,7 @@ export default function FloodEventsPage() {
   const [currentUser, setCurrentUser] = useState(null);
   const [isUserLoading, setIsUserLoading] = useState(true);
 
-  // Retraining Log States
-  const [retrainStatus, setRetrainStatus] = useState(null);
-  const [retrainEventKey, setRetrainEventKey] = useState("");
-  const [retrainLogs, setRetrainLogs] = useState([]);
+  const [selectedEvent, setSelectedEvent] = useState(null);
 
   const [files, setFiles] = useState({
     floodMap: { file: null, status: "idle", message: "" },
@@ -202,51 +227,6 @@ export default function FloodEventsPage() {
   useEffect(() => {
     fetchEvents();
   }, []);
-
-  // SSE Listener for Live Terminal Logs
-  useEffect(() => {
-    if (!retrainEventKey) return;
-
-    const eventSource = new EventSource(
-      `${API_BASE_URL}/api/events/logs/${retrainEventKey}`,
-    );
-
-    eventSource.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-
-      if (data.log) {
-        setRetrainLogs((prev) => [...prev, data.log]);
-      }
-      if (data.status) {
-        setRetrainStatus(data.status);
-        if (data.status === "done") {
-          toast.success("Retraining complete! Map rasters updated.");
-          eventSource.close();
-          setTimeout(() => {
-            setRetrainEventKey("");
-            setRetrainLogs([]);
-          }, 3000);
-          fetchEvents();
-        } else if (data.status.startsWith("Failed")) {
-          toast.error(`Retraining failed: ${data.status}`);
-          eventSource.close();
-        }
-      }
-    };
-
-    eventSource.onerror = () => {
-      console.error("SSE connection lost");
-      eventSource.close();
-    };
-
-    return () => eventSource.close();
-  }, [retrainEventKey]);
-
-  // Auto-scroll terminal
-  useEffect(() => {
-    const logEnd = document.getElementById("log-end");
-    if (logEnd) logEnd.scrollIntoView({ behavior: "smooth" });
-  }, [retrainLogs]);
 
   const handleLogout = async () => {
     await supabase.auth.signOut();
@@ -338,9 +318,7 @@ export default function FloodEventsPage() {
       setIsUploadOpen(false);
       fetchEvents();
 
-      setRetrainEventKey(data.event_key);
-      setRetrainStatus("queued");
-      setRetrainLogs(["[System] Connecting to server for training logs..."]);
+      startTraining(data.event_key);
 
       toast.success("Event data uploaded successfully!", {
         description: "Model retraining has started.",
@@ -614,6 +592,142 @@ export default function FloodEventsPage() {
     </form>
   );
 
+  const eventDetailsContent = selectedEvent ? (
+    <div className="space-y-6">
+      <div className="rounded-xl bg-slate-900 text-white p-5">
+        <div className="flex flex-wrap items-center gap-2 mb-2">
+          <Badge className="bg-blue-500/20 text-blue-300 hover:bg-blue-500/30 border-0">
+            Flood Event
+          </Badge>
+          <Badge
+            variant="outline"
+            className="text-green-300 border-green-500/40 bg-green-500/10"
+          >
+            Archived
+          </Badge>
+        </div>
+        <h3 className="text-xl font-bold leading-tight">
+          {selectedEvent.event_name}
+        </h3>
+        <p className="text-slate-300 text-sm flex items-center gap-1.5 mt-1">
+          <CalendarDays className="h-4 w-4" />
+          {formatEventDate(selectedEvent)}
+        </p>
+        {selectedEvent.rainfall_details && (
+          <p className="text-slate-200 text-sm mt-3 border-t border-slate-700 pt-3">
+            {selectedEvent.rainfall_details}
+          </p>
+        )}
+      </div>
+
+      <div>
+        <h4 className="text-sm font-semibold text-slate-900 mb-3">
+          Impact Summary
+        </h4>
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <MapPin className="h-3.5 w-3.5" /> Affected Barangays
+            </div>
+            <p className="text-lg font-bold text-slate-900">
+              {formatNumber(selectedEvent.affected_barangays)}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <Users className="h-3.5 w-3.5" /> Affected Families
+            </div>
+            <p className="text-lg font-bold text-slate-900">
+              {formatNumber(selectedEvent.affected_families)}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <Users className="h-3.5 w-3.5" /> Affected Individuals
+            </div>
+            <p className="text-lg font-bold text-slate-900">
+              {formatNumber(selectedEvent.affected_individuals)}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <HeartPulse className="h-3.5 w-3.5" /> Casualties
+            </div>
+            <p className="text-lg font-bold text-slate-900">
+              {formatNumber(selectedEvent.casualties)}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 col-span-2 sm:col-span-1">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <Building2 className="h-3.5 w-3.5" /> Infrastructure Damages
+            </div>
+            <p className="text-lg font-bold text-slate-900">
+              {formatNumber(selectedEvent.infrastructure_damages)}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <h4 className="text-sm font-semibold text-slate-900 mb-3">
+          Financial Damages
+        </h4>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="rounded-lg border border-slate-200 p-3">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <Coins className="h-3.5 w-3.5" /> Total Cost Damaged
+            </div>
+            <p className="text-lg font-bold text-slate-900">
+              {formatCurrency(selectedEvent.total_cost_damaged)}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 p-3">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <Home className="h-3.5 w-3.5" /> House Damages
+            </div>
+            <p className="text-sm font-medium text-slate-800 break-words">
+              {selectedEvent.house_damages_details || "N/A"}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 p-3">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <Beef className="h-3.5 w-3.5" /> Livestock & Poultry
+            </div>
+            <p className="text-lg font-bold text-slate-900">
+              {formatCurrency(selectedEvent.livestock_damages)}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 p-3">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <Wheat className="h-3.5 w-3.5" /> Agricultural Damages
+            </div>
+            <p className="text-lg font-bold text-slate-900">
+              {formatCurrency(selectedEvent.agricultural_damages)}
+            </p>
+          </div>
+          <div className="rounded-lg border border-slate-200 p-3 sm:col-span-2">
+            <div className="flex items-center gap-1.5 text-xs text-slate-500 mb-1">
+              <Zap className="h-3.5 w-3.5" /> Power Supply Damages
+            </div>
+            <p className="text-lg font-bold text-slate-900">
+              {formatCurrency(selectedEvent.power_supply_damages)}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <div className="text-xs text-slate-400 border-t pt-3 flex flex-wrap gap-x-4 gap-y-1">
+        <span>Event ID: {selectedEvent.id}</span>
+        <span>
+          Recorded:{" "}
+          {selectedEvent.created_at
+            ? new Date(selectedEvent.created_at).toLocaleString()
+            : "N/A"}
+        </span>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <SidebarProvider>
       <div className="flex h-screen w-full bg-slate-50 font-sans overflow-hidden">
@@ -723,7 +837,7 @@ export default function FloodEventsPage() {
                 <span className="sm:hidden">Upload</span>
               </Button>
               <Button
-                onClick={() => navigate("/map")}
+                onClick={() => navigate("/")}
                 className="bg-blue-600 hover:bg-blue-700 text-white gap-2 group"
               >
                 Open Map{" "}
@@ -735,41 +849,12 @@ export default function FloodEventsPage() {
             </div>
           </header>
 
-          {retrainEventKey && (
-            <div className="bg-slate-900 border-b border-slate-700 p-4 px-6 sticky top-20 z-10 shadow-lg animate-in slide-in-from-top-4">
-              <div className="flex items-center gap-3 mb-2">
-                <Loader2 className="h-5 w-5 text-blue-400 animate-spin" />
-                <h3 className="text-sm font-semibold text-white">
-                  Training Pipeline for {retrainEventKey}
-                  <span className="ml-2 text-xs font-normal text-slate-400">
-                    Status: {retrainStatus || "Connecting..."}
-                  </span>
-                </h3>
-              </div>
-
-              <div className="bg-black/50 p-4 rounded-md h-48 overflow-y-auto font-mono text-xs text-green-400 border border-slate-700">
-                {retrainLogs.length === 0 ? (
-                  <span className="text-slate-500 italic">
-                    Waiting for logs...
-                  </span>
-                ) : (
-                  retrainLogs.map((log, i) => (
-                    <div key={i} className="whitespace-pre-wrap mb-1">
-                      {log}
-                    </div>
-                  ))
-                )}
-                <div id="log-end" />
-              </div>
-            </div>
-          )}
-
-          <div className="p-4 sm:p-8 space-y-8 max-w-7xl mx-auto">
+          <div className="p-4 sm:p-8 space-y-8 max-w-7xl mx-auto pb-40">
             <div>
               <h3 className="text-lg font-semibold text-slate-900 mb-4">
                 Archived Events
               </h3>
-              <div className="grid gap-4 sm:gap-6 grid-cols-1 md:grid-cols-2 lg:grid-cols-3 animate-fade-in-up">
+              <div className="grid gap-4 sm:gap-6 grid-cols-1 md:grid-cols-2 lg:grid-cols-3 animate-fade-in-up items-stretch">
                 {isLoading ? (
                   [1, 2, 3].map((i) => (
                     <Card key={i} className="h-[340px]">
@@ -795,9 +880,9 @@ export default function FloodEventsPage() {
                   dbEvents.map((event) => (
                     <Card
                       key={event.id}
-                      className="flex flex-col hover:shadow-lg transition-shadow duration-300 group border-slate-200"
+                      className="flex flex-col h-full hover:shadow-lg transition-shadow duration-300 group border-slate-200"
                     >
-                      <CardHeader className="pb-4">
+                      <CardHeader className="pb-3">
                         <div className="flex justify-between items-start">
                           <Badge
                             variant="secondary"
@@ -812,23 +897,29 @@ export default function FloodEventsPage() {
                             Archived
                           </Badge>
                         </div>
-                        <CardTitle className="text-xl mt-2 group-hover:text-blue-600 transition-colors">
+                        <CardTitle className="text-xl mt-2 group-hover:text-blue-600 transition-colors line-clamp-2 min-h-[3.5rem]">
                           {event.event_name}
                         </CardTitle>
                         <CardDescription className="flex items-center gap-1.5 mt-1">
-                          <CalendarDays className="h-4 w-4" />
+                          <CalendarDays className="h-4 w-4 shrink-0" />
                           {formatEventDate(event)}
                         </CardDescription>
                       </CardHeader>
-                      <CardContent className="flex-1">
-                        <p className="text-sm text-slate-600 mb-6 line-clamp-3">
+
+                      <CardContent className="flex-1 flex flex-col">
+                        {/* Fixed-height description so the metrics grid aligns across all cards */}
+                        <p
+                          className="text-sm text-slate-600 mb-4 line-clamp-3 min-h-[60px]"
+                          title={event.rainfall_details || ""}
+                        >
                           {event.rainfall_details ||
                             "No rainfall details provided."}
                         </p>
-                        <div className="grid grid-cols-3 gap-2 bg-slate-50 p-3 rounded-lg border border-slate-100">
-                          <div className="flex flex-col items-center text-center">
-                            <CloudRain className="h-5 w-5 text-blue-500 mb-1" />
-                            <span className="text-xs text-slate-500">
+
+                        <div className="grid grid-cols-3 gap-2 bg-slate-50 p-3 rounded-lg border border-slate-100 mt-auto">
+                          <div className="flex flex-col items-center justify-between text-center min-w-0">
+                            <CloudRain className="h-5 w-5 text-blue-500 mb-1 shrink-0" />
+                            <span className="text-xs text-slate-500 leading-tight">
                               Rainfall
                             </span>
                             <span
@@ -838,34 +929,33 @@ export default function FloodEventsPage() {
                               Details
                             </span>
                           </div>
-                          <div className="flex flex-col items-center text-center border-x border-slate-200">
-                            <Wind className="h-5 w-5 text-teal-500 mb-1" />
-                            <span className="text-xs text-slate-500">
+                          <div className="flex flex-col items-center justify-between text-center border-x border-slate-200 min-w-0">
+                            <Wind className="h-5 w-5 text-teal-500 mb-1 shrink-0" />
+                            <span className="text-xs text-slate-500 leading-tight">
                               Families
                             </span>
-                            <span className="text-sm font-semibold">
+                            <span className="text-sm font-semibold truncate max-w-full">
                               {event.affected_families?.toLocaleString() ||
                                 "N/A"}
                             </span>
                           </div>
-                          <div className="flex flex-col items-center text-center">
-                            <AlertTriangle className="h-5 w-5 text-amber-500 mb-1" />
-                            <span className="text-xs text-slate-500">
+                          <div className="flex flex-col items-center justify-between text-center min-w-0">
+                            <AlertTriangle className="h-5 w-5 text-amber-500 mb-1 shrink-0" />
+                            <span className="text-xs text-slate-500 leading-tight">
                               Affected
                             </span>
-                            <span className="text-sm font-semibold">
+                            <span className="text-sm font-semibold truncate max-w-full">
                               {event.affected_barangays || "N/A"} Brgys
                             </span>
                           </div>
                         </div>
                       </CardContent>
+
                       <CardFooter className="pt-4 pb-4 border-t border-slate-100 mt-auto">
                         <Button
                           variant="outline"
                           className="w-full text-slate-600 hover:text-slate-900 group-hover:border-blue-300"
-                          onClick={() =>
-                            console.log(`Viewing details for ${event.id}`)
-                          }
+                          onClick={() => setSelectedEvent(event)}
                         >
                           View Details <ChevronRight className="ml-2 h-4 w-4" />
                         </Button>
@@ -879,6 +969,7 @@ export default function FloodEventsPage() {
         </main>
       </div>
 
+      {/* Upload Event: Sheet (mobile) / Dialog (desktop) */}
       {isMobile ? (
         <Sheet open={isUploadOpen} onOpenChange={setIsUploadOpen}>
           <SheetContent
@@ -915,6 +1006,47 @@ export default function FloodEventsPage() {
               </DialogDescription>
             </DialogHeader>
             {formContent}
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {/* Event Details: Sheet (mobile) / Dialog (desktop) */}
+      {isMobile ? (
+        <Sheet
+          open={!!selectedEvent}
+          onOpenChange={(open) => !open && setSelectedEvent(null)}
+        >
+          <SheetContent
+            side="bottom"
+            className="flex flex-col gap-0 p-0 max-h-[90dvh] rounded-t-2xl"
+          >
+            <div className="pt-2 pb-1 flex justify-center">
+              <div className="h-1.5 w-12 rounded-full bg-muted-foreground/30" />
+            </div>
+            <SheetHeader className="border-b px-4 pb-3 pt-1 text-left">
+              <SheetTitle>Event Details</SheetTitle>
+              <SheetDescription>
+                Full impact and damage report for this flood event.
+              </SheetDescription>
+            </SheetHeader>
+            <div className="flex-1 overflow-y-auto p-4">
+              {eventDetailsContent}
+            </div>
+          </SheetContent>
+        </Sheet>
+      ) : (
+        <Dialog
+          open={!!selectedEvent}
+          onOpenChange={(open) => !open && setSelectedEvent(null)}
+        >
+          <DialogContent className="w-[95vw] !max-w-3xl max-h-[90vh] p-6 overflow-y-auto">
+            <DialogHeader className="mb-4">
+              <DialogTitle>Event Details</DialogTitle>
+              <DialogDescription>
+                Full impact and damage report for this flood event.
+              </DialogDescription>
+            </DialogHeader>
+            {eventDetailsContent}
           </DialogContent>
         </Dialog>
       )}

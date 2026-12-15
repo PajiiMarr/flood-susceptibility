@@ -64,6 +64,8 @@ import {
   Crosshair,
   Box,
   Map as MapIcon,
+  Settings2,
+  X,
 } from "lucide-react";
 
 import {
@@ -1018,7 +1020,7 @@ async function fetchServerFsiBatch(
   return res.json();
 }
 
-async function resolveBarangayFsi(
+async function resolveBarangayFsiUncached(
   features,
   model = DEFAULT_FSI_MODEL,
   event = "overall",
@@ -1097,15 +1099,41 @@ async function resolveBarangayFsi(
   } catch (err) {
     for (const o of order) {
       result.set(o.name, {
-        risk: getRandomRiskLevel(),
+        risk: "Low Risk",
         probability: null,
         centroid: o.centroid,
         top_factors: [],
+        error: err.message,
       });
     }
+    return result; // don't cache failures; next switch retries
   }
   APP_CACHE.fsi[cacheKey] = result;
   return result;
+}
+
+const FSI_PENDING = {};
+function resolveBarangayFsi(
+  features,
+  model = DEFAULT_FSI_MODEL,
+  event = "overall",
+  simulationOverride = null,
+) {
+  const key = simulationOverride
+    ? `sim_${event}_${model}_${JSON.stringify(simulationOverride)}`
+    : `${event}_${model}`;
+  if (APP_CACHE.fsi[key]) return Promise.resolve(APP_CACHE.fsi[key]);
+  if (FSI_PENDING[key]) return FSI_PENDING[key];
+  const p = resolveBarangayFsiUncached(
+    features,
+    model,
+    event,
+    simulationOverride,
+  ).finally(() => {
+    delete FSI_PENDING[key];
+  });
+  FSI_PENDING[key] = p;
+  return p;
 }
 
 async function mapLimit(items, limit, fn) {
@@ -5341,6 +5369,9 @@ function FloodMap() {
   const [qgisOpen, setQgisOpen] = useState(false);
 
   const isDesktop = useMediaQuery("(min-width: 1024px)");
+  // Mobile: secondary controls are hidden until the user toggles them on.
+  const [controlsOpen, setControlsOpen] = useState(false);
+  const showControls = isDesktop || controlsOpen;
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [view3D, setView3D] = useState(false);
@@ -5962,16 +5993,6 @@ function FloodMap() {
             onFsiStatusChange={setFsiStatus}
           />
 
-          <FsiMapLayer
-            mode={fsiMapMode === "susceptibility" ? "none" : fsiMapMode}
-            fsiVisible={fsiVisible}
-            cityBoundary={cityBoundary}
-            barangayData={barangayData}
-            fsiModel={DEFAULT_FSI_MODEL}
-            selectedEvent={selectedEvent}
-            onFsiStatusChange={setFsiStatus}
-          />
-
           <POILayer
             onFacilities={setFacilities}
             hiddenFacilities={effectiveHiddenFacilities}
@@ -6019,37 +6040,47 @@ function FloodMap() {
             pixel={selectedPixel}
             risk={(pixelResult.sim || pixelResult.base)?.risk_class}
           />
-          <MapControls
-            onLocate={handleLocate}
-            onClear={handleClear}
-            onCenterLocation={handleCenter}
-            hasLocation={hasLocation}
-            compact={compact}
-          />
-          <LegendControl
-            fsiVisible={fsiVisible}
-            onToggleFsi={handleToggleFsi}
-            compact={compact}
-            legendOpen={legendOpen}
-            setLegendOpen={setLegendOpen}
-          />
+          {showControls && (
+            <MapControls
+              onLocate={handleLocate}
+              onClear={handleClear}
+              onCenterLocation={handleCenter}
+              hasLocation={hasLocation}
+              compact={compact}
+            />
+          )}
+          {showControls && (
+            <LegendControl
+              fsiVisible={fsiVisible}
+              onToggleFsi={handleToggleFsi}
+              compact={compact}
+              legendOpen={legendOpen}
+              setLegendOpen={setLegendOpen}
+            />
+          )}
 
-          <FsiModeControl
-            mode={fsiMapMode}
-            onModeChange={setFsiMapMode}
-            selectedEvent={selectedEvent}
-            compact={compact}
-            bottomOffset={showPeek ? PEEK_HEIGHT : 0}
-          />
+          {showControls && (
+            <FsiModeControl
+              mode={fsiMapMode}
+              onModeChange={setFsiMapMode}
+              selectedEvent={selectedEvent}
+              compact={compact}
+              bottomOffset={showPeek ? PEEK_HEIGHT : 0}
+            />
+          )}
 
-          <QGISLegend
-            layerKey={activeLayerKey}
-            config={activeLayerKey ? QGIS_LAYER_CONFIGS[activeLayerKey] : null}
-            stats={activeLayerKey ? qgisLayerStats[activeLayerKey] : null}
-            compact={compact}
-            qgisOpen={qgisOpen}
-            setQgisOpen={setQgisOpen}
-          />
+          {showControls && (
+            <QGISLegend
+              layerKey={activeLayerKey}
+              config={
+                activeLayerKey ? QGIS_LAYER_CONFIGS[activeLayerKey] : null
+              }
+              stats={activeLayerKey ? qgisLayerStats[activeLayerKey] : null}
+              compact={compact}
+              qgisOpen={qgisOpen}
+              setQgisOpen={setQgisOpen}
+            />
+          )}
         </MapContainer>
 
         {view3D && (
@@ -6159,52 +6190,85 @@ function FloodMap() {
             />
           </div>
 
-          <div style={{ pointerEvents: "auto" }}>
-            <FacilityTypeControl
-              facilityTypes={facilityTypes}
-              selectedTypes={selectedTypes}
-              onSelectAllTypes={handleSelectAllTypes}
-              onToggleType={handleToggleType}
-              facilitiesVisible={facilitiesVisible}
-              onToggleFacilitiesVisibility={handleToggleFacilitiesVisibility}
-              compact={compact}
-              openOverlay={openOverlay}
-              setOpenOverlay={setOpenOverlay}
-            />
-          </div>
+          {!isDesktop && (
+            <div style={{ pointerEvents: "auto" }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setControlsOpen((v) => !v);
+                  setOpenOverlay(null);
+                }}
+                aria-pressed={controlsOpen}
+                aria-label={controlsOpen ? "Hide controls" : "Show controls"}
+                title={controlsOpen ? "Hide controls" : "Show controls"}
+                style={{
+                  ...UNIFORM_CARD_STYLE,
+                  width: "auto",
+                  gap: "6px",
+                  color: controlsOpen ? "#fff" : "#333",
+                  backgroundColor: controlsOpen
+                    ? "#2563eb"
+                    : UNIFORM_CARD_STYLE.backgroundColor,
+                }}
+              >
+                {controlsOpen ? <X size={14} /> : <Settings2 size={14} />}
+                {controlsOpen ? "Hide controls" : "Controls"}
+              </button>
+            </div>
+          )}
 
-          <div style={{ pointerEvents: "auto" }}>
-            <SimulationControl
-              key={`${
-                selectedPixel
-                  ? `${selectedPixel.lat},${selectedPixel.lng}`
-                  : "none"
-              }-${showRaster ? "raster" : "free"}`}
-              onApply={handleApplySimulation}
-              currentOverride={simulationOverride}
-              pixel={selectedPixel}
-              onRequestPixel={() => handleModeChange("pixel")}
-              compact={compact}
-              disabled={showRaster}
-            />
-          </div>
+          {showControls && (
+            <>
+              <div style={{ pointerEvents: "auto" }}>
+                <FacilityTypeControl
+                  facilityTypes={facilityTypes}
+                  selectedTypes={selectedTypes}
+                  onSelectAllTypes={handleSelectAllTypes}
+                  onToggleType={handleToggleType}
+                  facilitiesVisible={facilitiesVisible}
+                  onToggleFacilitiesVisibility={
+                    handleToggleFacilitiesVisibility
+                  }
+                  compact={compact}
+                  openOverlay={openOverlay}
+                  setOpenOverlay={setOpenOverlay}
+                />
+              </div>
 
-          <div style={{ pointerEvents: "auto" }}>
-            <MapModeControl
-              mode={mapMode}
-              onModeChange={handleModeChange}
-              compact={compact}
-            />
-          </div>
+              <div style={{ pointerEvents: "auto" }}>
+                <SimulationControl
+                  key={`${
+                    selectedPixel
+                      ? `${selectedPixel.lat},${selectedPixel.lng}`
+                      : "none"
+                  }-${showRaster ? "raster" : "free"}`}
+                  onApply={handleApplySimulation}
+                  currentOverride={simulationOverride}
+                  pixel={selectedPixel}
+                  onRequestPixel={() => handleModeChange("pixel")}
+                  compact={compact}
+                  disabled={showRaster}
+                />
+              </div>
 
-          <div style={{ pointerEvents: "auto" }}>
-            <EventSelector
-              selectedEvent={selectedEvent}
-              onEventChange={setSelectedEvent}
-              availableEvents={availableEvents}
-              compact={compact}
-            />
-          </div>
+              <div style={{ pointerEvents: "auto" }}>
+                <MapModeControl
+                  mode={mapMode}
+                  onModeChange={handleModeChange}
+                  compact={compact}
+                />
+              </div>
+
+              <div style={{ pointerEvents: "auto" }}>
+                <EventSelector
+                  selectedEvent={selectedEvent}
+                  onEventChange={setSelectedEvent}
+                  availableEvents={availableEvents}
+                  compact={compact}
+                />
+              </div>
+            </>
+          )}
         </div>
 
         <FsiLoadingIndicator
@@ -6212,20 +6276,22 @@ function FloodMap() {
           visible={fsiVisible}
           compact={compact}
         />
-        <div onClickCapture={() => setOpenOverlay(null)}>
-          <BaseLayerSwitcher
-            baseLayer={baseLayer}
-            onBaseLayerChange={setBaseLayer}
-            layerConfigs={QGIS_LAYER_CONFIGS}
-            activeLayers={activeQGISLayers}
-            onLayerToggle={handleLayerToggle}
-            layerErrors={qgisLayerErrors}
-            layerLoading={qgisLayerLoading}
-            layerProgress={qgisLayerProgress}
-            compact={compact}
-            bottomOffset={showPeek ? PEEK_HEIGHT : 0}
-          />
-        </div>
+        {showControls && (
+          <div onClickCapture={() => setOpenOverlay(null)}>
+            <BaseLayerSwitcher
+              baseLayer={baseLayer}
+              onBaseLayerChange={setBaseLayer}
+              layerConfigs={QGIS_LAYER_CONFIGS}
+              activeLayers={activeQGISLayers}
+              onLayerToggle={handleLayerToggle}
+              layerErrors={qgisLayerErrors}
+              layerLoading={qgisLayerLoading}
+              layerProgress={qgisLayerProgress}
+              compact={compact}
+              bottomOffset={showPeek ? PEEK_HEIGHT : 0}
+            />
+          </div>
+        )}
       </div>
 
       {isDesktop && (

@@ -239,7 +239,7 @@ export default function Dashboard() {
               </div>
             </div>
             <Button
-              onClick={() => navigate("/map")}
+              onClick={() => navigate("/")}
               className="bg-blue-600 hover:bg-blue-700 text-white gap-2 group"
             >
               Open Map{" "}
