@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Map,
@@ -23,6 +23,8 @@ import {
   HeartPulse,
   Building2,
   MapPin,
+  Download,
+  Database,
 } from "lucide-react";
 import { supabase } from "@/lib/supabaseClient";
 import * as geotiff from "geotiff";
@@ -80,10 +82,10 @@ const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:8000";
 
 const EXPECTED_METADATA = {
-  width: 5923,
-  height: 7300,
-  originX: 121.8974428826064,
-  originY: 7.5137934345726016,
+  width: 5924,
+  height: 7299,
+  originX: 121.89743146776894,
+  originY: 7.513778530960914,
   pixelSizeX: 8.983152841195215e-5,
   pixelSizeY: 8.983152841195215e-5,
 };
@@ -103,6 +105,20 @@ const EMPTY_METADATA = {
   agriculturalDamages: "",
   powerSupplyDamages: "",
 };
+
+const AZURE_BLOB_SAS_URL = import.meta.env.VITE_BLOB_SAS_URL || "";
+
+function buildAzureBlobUrl(blobPath) {
+  if (!AZURE_BLOB_SAS_URL) return "";
+  const [baseUrl, sasToken] = AZURE_BLOB_SAS_URL.split("?");
+  const encoded = blobPath
+    .split("/")
+    .map((s) => encodeURIComponent(s))
+    .join("/");
+  return sasToken
+    ? `${baseUrl}/${encoded}?${sasToken}`
+    : `${baseUrl}/${encoded}`;
+}
 
 async function validateTiffMetadata(file) {
   try {
@@ -166,6 +182,228 @@ function formatCurrency(val) {
   })}`;
 }
 
+function formatBytes(bytes) {
+  if (bytes == null) return "—";
+  const units = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  let n = Number(bytes);
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${n.toFixed(n >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+const FILE_LABELS = {
+  flood_map: {
+    name: "flood_map.tif",
+    title: "Flood Map",
+    desc: "Binary flood extent (1 = flood, 0 = non-flood) from Sentinel-1 SAR change detection.",
+  },
+  diff_db: {
+    name: "diff_db.tif",
+    title: "Difference (dB)",
+    desc: "Backscatter difference (post − pre) in decibels; negative values indicate water.",
+  },
+  ndfi: {
+    name: "ndfi.tif",
+    title: "NDFI",
+    desc: "Normalized Difference Flood Index: (pre − post) / (pre + post); values near 1 indicate open water.",
+  },
+};
+
+function getEventKey(event) {
+  const MONTH_ABBR = [
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "may",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "oct",
+    "nov",
+    "dec",
+  ];
+  if (event.month && event.year) {
+    return `${MONTH_ABBR[event.month - 1]}_${event.year}`;
+  }
+  return "";
+}
+
+async function fetchAzureBlobInfo(eventKey) {
+  if (!eventKey) return null;
+  const files = ["flood_map.tif", "diff_db.tif", "ndfi.tif"];
+  const results = {};
+  for (const f of files) {
+    const key = f.replace(".tif", "");
+    const url = buildAzureBlobUrl(`events/${eventKey}/${f}`);
+    if (!url) {
+      results[key] = { url: null, status: "missing-config" };
+      continue;
+    }
+    try {
+      const res = await fetch(url, { method: "HEAD" });
+      if (res.ok) {
+        results[key] = {
+          url,
+          size: res.headers.get("content-length"),
+          lastModified: res.headers.get("last-modified"),
+          status: "available",
+        };
+      } else {
+        results[key] = {
+          url,
+          status: res.status === 404 ? "missing" : "error",
+        };
+      }
+    } catch (err) {
+      results[key] = { url, status: "error", message: err.message };
+    }
+  }
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// Inline TIFF preview (renders first band to a <canvas> via geotiff.js)
+// ---------------------------------------------------------------------------
+function TiffPreview({ url, title, maxWidth = 480, height = 240 }) {
+  const canvasRef = useRef(null);
+  const [state, setState] = useState("loading");
+  const [error, setError] = useState("");
+  const [stats, setStats] = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setState("loading");
+    setError("");
+    setStats(null);
+
+    (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const buf = await res.arrayBuffer();
+        const tiff = await geotiff.fromArrayBuffer(buf);
+        const image = await tiff.getImage();
+        const w = image.getWidth();
+        const h = image.getHeight();
+
+        const scale = Math.min(1, maxWidth / w);
+        const outW = Math.max(1, Math.floor(w * scale));
+        const outH = Math.max(1, Math.floor(h * scale));
+
+        let raster;
+        try {
+          raster = await image.readRasters({
+            width: outW,
+            height: outH,
+            interleave: false,
+            pool: null,
+          });
+        } catch {
+          raster = await image.readRasters({ interleave: false });
+        }
+        if (cancelled) return;
+
+        const band = raster[0];
+        let min = Infinity;
+        let max = -Infinity;
+        for (let i = 0; i < band.length; i++) {
+          const v = band[i];
+          if (Number.isFinite(v)) {
+            if (v < min) min = v;
+            if (v > max) max = v;
+          }
+        }
+        const range = max - min || 1;
+        setStats({ min, max, width: w, height: h });
+
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext("2d");
+        const img = ctx.createImageData(outW, outH);
+
+        for (let i = 0; i < band.length; i++) {
+          const v = band[i];
+          const idx = i * 4;
+          if (!Number.isFinite(v)) {
+            img.data[idx + 3] = 0;
+            continue;
+          }
+          const t = (v - min) / range;
+          let r, g, b;
+          if (t < 0.5) {
+            const u = t * 2;
+            r = Math.round(255 * u);
+            g = Math.round(255 * u);
+            b = Math.round(255 * (1 - u));
+          } else {
+            const u = (t - 0.5) * 2;
+            r = 255;
+            g = Math.round(255 * (1 - u));
+            b = 0;
+          }
+          img.data[idx] = r;
+          img.data[idx + 1] = g;
+          img.data[idx + 2] = b;
+          img.data[idx + 3] = 255;
+        }
+        ctx.putImageData(img, 0, 0);
+        setState("ready");
+      } catch (err) {
+        if (!cancelled) {
+          setError(err.message || "Preview failed");
+          setState("error");
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [url, maxWidth]);
+
+  return (
+    <div className="rounded border border-slate-200 overflow-hidden bg-slate-50">
+      <div className="px-2 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
+        <span className="text-xs font-semibold text-slate-700">{title}</span>
+        {stats && (
+          <span className="text-[10px] text-slate-500">
+            {stats.width}×{stats.height}
+          </span>
+        )}
+      </div>
+      <div style={{ height }} className="flex items-center justify-center">
+        {state === "loading" && (
+          <Loader2 className="h-5 w-5 animate-spin text-slate-400" />
+        )}
+        {state === "error" && (
+          <p className="text-[11px] text-red-500 px-3 text-center">{error}</p>
+        )}
+        <canvas
+          ref={canvasRef}
+          style={{
+            display: state === "ready" ? "block" : "none",
+            maxWidth: "100%",
+            maxHeight: "100%",
+            imageRendering: "pixelated",
+          }}
+        />
+      </div>
+      {stats && state === "ready" && (
+        <div className="px-2 py-1 text-[10px] text-slate-500 border-t border-slate-200 bg-white">
+          min {stats.min.toFixed(2)} · max {stats.max.toFixed(2)}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function FloodEventsPage() {
   const navigate = useNavigate();
   const { startTraining } = useTrainingLog();
@@ -182,6 +420,8 @@ export default function FloodEventsPage() {
   const [isUserLoading, setIsUserLoading] = useState(true);
 
   const [selectedEvent, setSelectedEvent] = useState(null);
+  const [blobInfo, setBlobInfo] = useState(null);
+  const [blobLoading, setBlobLoading] = useState(false);
 
   const [files, setFiles] = useState({
     floodMap: { file: null, status: "idle", message: "" },
@@ -227,6 +467,27 @@ export default function FloodEventsPage() {
   useEffect(() => {
     fetchEvents();
   }, []);
+
+  useEffect(() => {
+    if (!selectedEvent) {
+      setBlobInfo(null);
+      return;
+    }
+    let cancelled = false;
+    setBlobLoading(true);
+    setBlobInfo(null);
+    const eventKey = getEventKey(selectedEvent);
+    fetchAzureBlobInfo(eventKey)
+      .then((info) => {
+        if (!cancelled) setBlobInfo(info);
+      })
+      .finally(() => {
+        if (!cancelled) setBlobLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedEvent]);
 
   const handleLogout = async () => {
     await supabase.auth.signOut();
@@ -716,6 +977,88 @@ export default function FloodEventsPage() {
         </div>
       </div>
 
+      {/* Azure Blob spatial files with inline preview + download */}
+      <div>
+        <h4 className="text-sm font-semibold text-slate-900 mb-3 flex items-center gap-2">
+          <Database className="h-4 w-4" /> Spatial Data (Azure Blob)
+        </h4>
+        {blobLoading ? (
+          <div className="space-y-3">
+            {[1, 2, 3].map((i) => (
+              <Skeleton key={i} className="h-64 w-full" />
+            ))}
+          </div>
+        ) : !blobInfo ? (
+          <p className="text-xs text-slate-500">
+            Cannot derive event key (missing month/year).
+          </p>
+        ) : (
+          <div className="flex flex-col gap-4">
+            {["flood_map", "diff_db", "ndfi"].map((key) => {
+              const meta = FILE_LABELS[key];
+              const info = blobInfo[key] || {};
+              const isAvailable = info.status === "available";
+              return (
+                <div
+                  key={key}
+                  className="rounded-lg border border-slate-200 p-3 flex flex-col gap-3"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <p className="text-sm font-semibold text-slate-900">
+                          {meta.title}
+                        </p>
+                        <Badge
+                          variant="outline"
+                          className={
+                            isAvailable
+                              ? "text-green-700 border-green-200 bg-green-50"
+                              : "text-red-700 border-red-200 bg-red-50"
+                          }
+                        >
+                          {isAvailable ? "Available" : info.status || "Missing"}
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-1">{meta.desc}</p>
+                      <p className="text-[11px] font-mono text-slate-400 mt-1 truncate">
+                        events/{getEventKey(selectedEvent)}/{meta.name}
+                      </p>
+                    </div>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      {isAvailable && (
+                        <span className="text-[11px] text-slate-500">
+                          {formatBytes(info.size)}
+                        </span>
+                      )}
+                      {isAvailable && info.url && (
+                        <a
+                          href={info.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          download={meta.name}
+                          className="inline-flex items-center gap-1 text-xs text-blue-600 hover:text-blue-800 font-medium"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Download
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  {isAvailable && info.url && (
+                    <TiffPreview
+                      url={info.url}
+                      title={meta.name}
+                      height={320}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       <div className="text-xs text-slate-400 border-t pt-3 flex flex-wrap gap-x-4 gap-y-1">
         <span>Event ID: {selectedEvent.id}</span>
         <span>
@@ -907,7 +1250,6 @@ export default function FloodEventsPage() {
                       </CardHeader>
 
                       <CardContent className="flex-1 flex flex-col">
-                        {/* Fixed-height description so the metrics grid aligns across all cards */}
                         <p
                           className="text-sm text-slate-600 mb-4 line-clamp-3 min-h-[60px]"
                           title={event.rainfall_details || ""}
@@ -969,7 +1311,6 @@ export default function FloodEventsPage() {
         </main>
       </div>
 
-      {/* Upload Event: Sheet (mobile) / Dialog (desktop) */}
       {isMobile ? (
         <Sheet open={isUploadOpen} onOpenChange={setIsUploadOpen}>
           <SheetContent
@@ -1010,7 +1351,6 @@ export default function FloodEventsPage() {
         </Dialog>
       )}
 
-      {/* Event Details: Sheet (mobile) / Dialog (desktop) */}
       {isMobile ? (
         <Sheet
           open={!!selectedEvent}
