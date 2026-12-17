@@ -65,6 +65,8 @@ export function TrainingLogProvider({ children }) {
   const dragStartYRef = useRef(0);
   const dragStartHeightRef = useRef(0);
   const logContainerRef = useRef(null);
+  // Server log lines already held; the server replays from line 0 on connect
+  const serverLinesRef = useRef(persisted?.serverLines ?? 0);
 
   const MIN_LOG_HEIGHT = 120;
   const MAX_LOG_HEIGHT = 720;
@@ -75,6 +77,7 @@ export function TrainingLogProvider({ children }) {
       eventKey: retrainEventKey,
       status: retrainStatus,
       logs: retrainLogs,
+      serverLines: serverLinesRef.current,
       panelOpen: isLogPanelOpen,
       panelHeight: logPanelHeight,
     });
@@ -92,11 +95,13 @@ export function TrainingLogProvider({ children }) {
       if (e.key !== STORAGE_KEY) return;
       const next = loadSession();
       if (!next) {
+        serverLinesRef.current = 0;
         setRetrainEventKey("");
         setRetrainStatus(null);
         setRetrainLogs([]);
         return;
       }
+      serverLinesRef.current = next.serverLines ?? 0;
       setRetrainEventKey(next.eventKey || "");
       setRetrainStatus(next.status || null);
       setRetrainLogs(next.logs || []);
@@ -109,14 +114,16 @@ export function TrainingLogProvider({ children }) {
 
   // Start a new training session (call after successful upload)
   const startTraining = useCallback((eventKey) => {
+    serverLinesRef.current = 0;
     setRetrainEventKey(eventKey);
     setRetrainStatus("queued");
     setRetrainLogs(["[System] Connecting to server for training logs..."]);
     setIsLogPanelOpen(true);
   }, []);
 
-  // Terminate the terminal: stop the stream and reset the session (manual only)
+  // Clear the terminal (manual only; logs are kept when a run finishes)
   const clearTraining = useCallback(() => {
+    serverLinesRef.current = 0;
     setRetrainEventKey("");
     setRetrainStatus(null);
     setRetrainLogs([]);
@@ -126,8 +133,9 @@ export function TrainingLogProvider({ children }) {
   useEffect(() => {
     if (!retrainEventKey || isFinished(retrainStatus)) return;
 
-    // The server replays the full log from the start, so drop any stale copy
-    setRetrainLogs([]);
+    // The server replays the full log on connect: skip lines we already hold
+    const already = serverLinesRef.current;
+    let received = 0;
 
     const eventSource = new EventSource(
       `${API_BASE_URL}/api/events/logs/${retrainEventKey}`,
@@ -142,7 +150,10 @@ export function TrainingLogProvider({ children }) {
       }
 
       if (data.log) {
-        setRetrainLogs((prev) => [...prev, data.log]);
+        if (received++ >= already) {
+          serverLinesRef.current = received;
+          setRetrainLogs((prev) => [...prev, data.log]);
+        }
       }
       if (data.status) {
         setRetrainStatus(data.status);
@@ -151,8 +162,10 @@ export function TrainingLogProvider({ children }) {
       }
     };
 
-    // Connection lost: stop reconnecting and mark the run as failed
-    eventSource.onopen = () => setRetrainLogs([]);
+    // Auto-reconnects replay from line 0, so restart the skip counter
+    eventSource.onopen = () => {
+      received = 0;
+    };
 
     eventSource.onerror = () => {
       // EventSource retries by itself unless it's CLOSED
