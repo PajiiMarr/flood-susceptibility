@@ -1,7 +1,11 @@
-import React, { useState, useEffect, useRef } from "react";
+// src/pages/FloodEventsPage.jsx
+// Requires: npm install exceljs
+import React, { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
+import EventInfrastructure from "./EventInfrastructure";
+// Import: alias the icon
 import {
-  Map,
+  Map as MapIcon,
   LayoutDashboard,
   LogOut,
   ArrowRight,
@@ -25,6 +29,7 @@ import {
   MapPin,
   Download,
   Database,
+  FileSpreadsheet,
 } from "lucide-react";
 import { supabase } from "@/lib/supabaseClient";
 import * as geotiff from "geotiff";
@@ -194,6 +199,303 @@ function formatBytes(bytes) {
   return `${n.toFixed(n >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
 }
 
+// ---------------------------------------------------------------------------
+// Printable Excel reports
+// ---------------------------------------------------------------------------
+const COUNT_FORMAT = "#,##0";
+const PESO_FORMAT = '"₱" #,##0.00';
+const THIN = { style: "thin", color: { argb: "FFCBD5E1" } };
+const BORDER = { top: THIN, left: THIN, bottom: THIN, right: THIN };
+
+const REPORT_FIELDS = [
+  {
+    key: "affected_barangays",
+    label: "Affected Barangays",
+    format: COUNT_FORMAT,
+  },
+  {
+    key: "affected_families",
+    label: "Affected Families",
+    format: COUNT_FORMAT,
+  },
+  {
+    key: "affected_individuals",
+    label: "Affected Individuals",
+    format: COUNT_FORMAT,
+    total: true,
+  },
+  { key: "casualties", label: "Casualties", format: COUNT_FORMAT, total: true },
+  {
+    key: "infrastructure_damages",
+    label: "Infrastructure Damages",
+    format: COUNT_FORMAT,
+    total: true,
+  },
+  {
+    key: "total_cost_damaged",
+    label: "Total Cost Damaged",
+    format: PESO_FORMAT,
+    total: true,
+  },
+  {
+    key: "livestock_damages",
+    label: "Livestock & Poultry",
+    format: PESO_FORMAT,
+    total: true,
+  },
+  {
+    key: "agricultural_damages",
+    label: "Agricultural Damages",
+    format: PESO_FORMAT,
+    total: true,
+  },
+  {
+    key: "power_supply_damages",
+    label: "Power Supply Damages",
+    format: PESO_FORMAT,
+    total: true,
+  },
+];
+
+// Event date as YYYY-MM-DD; without a day, use the last day of the month
+function getCutoffDate({ year, month, day }) {
+  if (!year || !month) return null;
+  const d = day || new Date(year, month, 0).getDate();
+  return `${year}-${String(month).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+async function fetchDrainageProjects(cutoff) {
+  const rows = [];
+  if (!cutoff) return rows;
+  for (let from = 0; ; ) {
+    const { data, error } = await supabase
+      .from("infrastructure_projects")
+      .select("id, project_name, category, completion_date")
+      .eq("infra_type", "flood_drainage")
+      .lte("completion_date", cutoff)
+      .order("completion_date", { ascending: false })
+      .order("id")
+      .range(from, from + 999);
+    if (error) throw error;
+    if (data.length === 0) return rows;
+    rows.push(...data);
+    from += data.length;
+  }
+}
+
+function toCellValue(val) {
+  if (val === null || val === undefined || val === "") return "N/A";
+  return Number(val);
+}
+
+function createSheet(workbook, name, widths, orientation) {
+  const sheet = workbook.addWorksheet(name, {
+    pageSetup: {
+      paperSize: 9, // A4
+      orientation,
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+      horizontalCentered: true,
+      margins: {
+        left: 0.4,
+        right: 0.4,
+        top: 0.6,
+        bottom: 0.6,
+        header: 0.3,
+        footer: 0.3,
+      },
+    },
+    headerFooter: { oddFooter: "&LABENIDA&RPage &P of &N" },
+  });
+  sheet.columns = widths.map((width) => ({ width }));
+  return sheet;
+}
+
+function addTitle(sheet, title, subtitle) {
+  [title, subtitle].forEach((text, i) => {
+    const row = sheet.addRow([text]);
+    sheet.mergeCells(row.number, 1, row.number, sheet.columnCount);
+    row.getCell(1).font = i === 0 ? { bold: true, size: 16 } : { italic: true };
+    row.getCell(1).alignment = { horizontal: "center" };
+  });
+  sheet.addRow([]);
+}
+
+function styleRow(row, { header = false, bold = false } = {}) {
+  row.eachCell({ includeEmpty: true }, (cell) => {
+    cell.border = BORDER;
+    cell.alignment = { vertical: "top", wrapText: true };
+    if (bold) cell.font = { bold: true };
+    if (header) {
+      cell.font = { bold: true, color: { argb: "FFFFFFFF" } };
+      cell.fill = {
+        type: "pattern",
+        pattern: "solid",
+        fgColor: { argb: "FF0F172A" },
+      };
+    }
+  });
+}
+
+function addProjectsSheet(workbook, projects, subtitle) {
+  const sheet = createSheet(
+    workbook,
+    "Flood Drainage",
+    [6, 60, 24, 18],
+    "portrait",
+  );
+  addTitle(sheet, "Completed Flood Drainage Projects", subtitle);
+  const header = sheet.addRow([
+    "No.",
+    "Project Name",
+    "Category",
+    "Completion Date",
+  ]);
+  styleRow(header, { header: true });
+  sheet.pageSetup.printTitlesRow = `${header.number}:${header.number}`;
+
+  if (projects.length === 0) {
+    styleRow(sheet.addRow(["", "No completed projects found.", "", ""]));
+    return;
+  }
+  projects.forEach((p, i) => {
+    styleRow(
+      sheet.addRow([
+        i + 1,
+        p.project_name,
+        p.category || "N/A",
+        p.completion_date,
+      ]),
+    );
+  });
+}
+
+async function downloadWorkbook(workbook, filename) {
+  const buffer = await workbook.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportEventReport(event) {
+  const { default: ExcelJS } = await import("exceljs");
+  const projects = await fetchDrainageProjects(getCutoffDate(event));
+  const workbook = new ExcelJS.Workbook();
+  const sheet = createSheet(workbook, "Event Report", [30, 60], "portrait");
+  addTitle(sheet, "Flood Event Report", "Zamboanga City");
+
+  const addField = (label, value, format) => {
+    const row = sheet.addRow([label, value]);
+    styleRow(row);
+    row.getCell(1).font = { bold: true };
+    row.getCell(2).alignment = {
+      vertical: "top",
+      horizontal: "left",
+      wrapText: true,
+    };
+    if (format) row.getCell(2).numFmt = format;
+  };
+
+  addField("Event Name", event.event_name);
+  addField("Event Date", formatEventDate(event));
+  addField("Rainfall Details", event.rainfall_details || "N/A");
+  REPORT_FIELDS.forEach((f) =>
+    addField(f.label, toCellValue(event[f.key]), f.format),
+  );
+  addField("House Damages", event.house_damages_details || "N/A");
+  addField("Flood Drainage Projects Completed", projects.length, COUNT_FORMAT);
+
+  sheet.addRow([]);
+  sheet.addRow([`Generated: ${new Date().toLocaleString()}`]);
+  sheet.addRow([]);
+  sheet.addRow(["Prepared by:", "Noted by:"]);
+  sheet.addRow([]);
+  sheet.addRow(["_________________________", "_________________________"]);
+
+  addProjectsSheet(workbook, projects, `As of ${formatEventDate(event)}`);
+
+  const suffix = getEventKey(event) || event.id;
+  await downloadWorkbook(workbook, `flood_report_${suffix}.xlsx`);
+}
+
+async function exportSummaryReport(events) {
+  const { default: ExcelJS } = await import("exceljs");
+  const sorted = [...events].sort((a, b) =>
+    (getCutoffDate(a) || "").localeCompare(getCutoffDate(b) || ""),
+  );
+  const latest = sorted.length
+    ? getCutoffDate(sorted[sorted.length - 1])
+    : null;
+  const projects = await fetchDrainageProjects(latest);
+
+  const workbook = new ExcelJS.Workbook();
+  const sheet = createSheet(
+    workbook,
+    "Summary",
+    [32, 18, 13, 13, 13, 12, 15, 18, 18, 18, 18, 15],
+    "landscape",
+  );
+  addTitle(
+    sheet,
+    "Flood Events Summary Report",
+    `Zamboanga City · Generated ${new Date().toLocaleString()}`,
+  );
+
+  const header = sheet.addRow([
+    "Event Name",
+    "Date",
+    ...REPORT_FIELDS.map((f) => f.label),
+    "Drainage Projects Completed",
+  ]);
+  styleRow(header, { header: true });
+  sheet.pageSetup.printTitlesRow = `${header.number}:${header.number}`;
+
+  const firstDataRow = header.number + 1;
+  sorted.forEach((event) => {
+    const cutoff = getCutoffDate(event);
+    const row = sheet.addRow([
+      event.event_name,
+      formatEventDate(event),
+      ...REPORT_FIELDS.map((f) => toCellValue(event[f.key])),
+      cutoff
+        ? projects.filter((p) => p.completion_date <= cutoff).length
+        : "N/A",
+    ]);
+    styleRow(row);
+    REPORT_FIELDS.forEach((f, i) => {
+      row.getCell(i + 3).numFmt = f.format;
+    });
+  });
+
+  const lastDataRow = sheet.rowCount;
+  const totalRow = sheet.addRow(["TOTAL"]);
+  REPORT_FIELDS.forEach((f, i) => {
+    if (!f.total) return;
+    const cell = totalRow.getCell(i + 3);
+    const column = sheet.getColumn(i + 3).letter;
+    cell.value = {
+      formula: `SUM(${column}${firstDataRow}:${column}${lastDataRow})`,
+      result: sorted.reduce((sum, e) => sum + (Number(e[f.key]) || 0), 0),
+    };
+    cell.numFmt = f.format;
+  });
+  totalRow.getCell(REPORT_FIELDS.length + 3).value = "";
+  styleRow(totalRow, { bold: true });
+
+  addProjectsSheet(workbook, projects, "As of the latest flood event");
+
+  await downloadWorkbook(workbook, "flood_events_summary.xlsx");
+}
+
 const FILE_LABELS = {
   flood_map: {
     name: "flood_map.tif",
@@ -233,175 +535,47 @@ function getEventKey(event) {
   return "";
 }
 
+// Cached so reopening a modal doesn't send the HEAD requests again
+const BLOB_INFO_CACHE = new Map();
+
 async function fetchAzureBlobInfo(eventKey) {
   if (!eventKey) return null;
-  const files = ["flood_map.tif", "diff_db.tif", "ndfi.tif"];
-  const results = {};
-  for (const f of files) {
-    const key = f.replace(".tif", "");
-    const url = buildAzureBlobUrl(`events/${eventKey}/${f}`);
-    if (!url) {
-      results[key] = { url: null, status: "missing-config" };
-      continue;
-    }
-    try {
-      const res = await fetch(url, { method: "HEAD" });
-      if (res.ok) {
-        results[key] = {
-          url,
-          size: res.headers.get("content-length"),
-          lastModified: res.headers.get("last-modified"),
-          status: "available",
-        };
-      } else {
-        results[key] = {
-          url,
-          status: res.status === 404 ? "missing" : "error",
-        };
+  if (BLOB_INFO_CACHE.has(eventKey)) return BLOB_INFO_CACHE.get(eventKey);
+
+  const entries = await Promise.all(
+    ["flood_map", "diff_db", "ndfi"].map(async (key) => {
+      const url = buildAzureBlobUrl(`events/${eventKey}/${key}.tif`);
+      if (!url) return [key, { url: null, status: "missing-config" }];
+      try {
+        const res = await fetch(url, {
+          method: "HEAD",
+          cache: "no-store",
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) {
+          const status = res.status === 404 ? "missing" : "error";
+          return [key, { url, status }];
+        }
+        return [
+          key,
+          {
+            url,
+            size: res.headers.get("content-length"),
+            lastModified: res.headers.get("last-modified"),
+            status: "available",
+          },
+        ];
+      } catch (err) {
+        return [key, { url, status: "error", message: err.message }];
       }
-    } catch (err) {
-      results[key] = { url, status: "error", message: err.message };
-    }
+    }),
+  );
+
+  const results = Object.fromEntries(entries);
+  if (entries.every(([, info]) => info.status === "available")) {
+    BLOB_INFO_CACHE.set(eventKey, results);
   }
   return results;
-}
-
-// ---------------------------------------------------------------------------
-// Inline TIFF preview (renders first band to a <canvas> via geotiff.js)
-// ---------------------------------------------------------------------------
-function TiffPreview({ url, title, maxWidth = 480, height = 240 }) {
-  const canvasRef = useRef(null);
-  const [state, setState] = useState("loading");
-  const [error, setError] = useState("");
-  const [stats, setStats] = useState(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    setState("loading");
-    setError("");
-    setStats(null);
-
-    (async () => {
-      try {
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const buf = await res.arrayBuffer();
-        const tiff = await geotiff.fromArrayBuffer(buf);
-        const image = await tiff.getImage();
-        const w = image.getWidth();
-        const h = image.getHeight();
-
-        const scale = Math.min(1, maxWidth / w);
-        const outW = Math.max(1, Math.floor(w * scale));
-        const outH = Math.max(1, Math.floor(h * scale));
-
-        let raster;
-        try {
-          raster = await image.readRasters({
-            width: outW,
-            height: outH,
-            interleave: false,
-            pool: null,
-          });
-        } catch {
-          raster = await image.readRasters({ interleave: false });
-        }
-        if (cancelled) return;
-
-        const band = raster[0];
-        let min = Infinity;
-        let max = -Infinity;
-        for (let i = 0; i < band.length; i++) {
-          const v = band[i];
-          if (Number.isFinite(v)) {
-            if (v < min) min = v;
-            if (v > max) max = v;
-          }
-        }
-        const range = max - min || 1;
-        setStats({ min, max, width: w, height: h });
-
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        canvas.width = outW;
-        canvas.height = outH;
-        const ctx = canvas.getContext("2d");
-        const img = ctx.createImageData(outW, outH);
-
-        for (let i = 0; i < band.length; i++) {
-          const v = band[i];
-          const idx = i * 4;
-          if (!Number.isFinite(v)) {
-            img.data[idx + 3] = 0;
-            continue;
-          }
-          const t = (v - min) / range;
-          let r, g, b;
-          if (t < 0.5) {
-            const u = t * 2;
-            r = Math.round(255 * u);
-            g = Math.round(255 * u);
-            b = Math.round(255 * (1 - u));
-          } else {
-            const u = (t - 0.5) * 2;
-            r = 255;
-            g = Math.round(255 * (1 - u));
-            b = 0;
-          }
-          img.data[idx] = r;
-          img.data[idx + 1] = g;
-          img.data[idx + 2] = b;
-          img.data[idx + 3] = 255;
-        }
-        ctx.putImageData(img, 0, 0);
-        setState("ready");
-      } catch (err) {
-        if (!cancelled) {
-          setError(err.message || "Preview failed");
-          setState("error");
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [url, maxWidth]);
-
-  return (
-    <div className="rounded border border-slate-200 overflow-hidden bg-slate-50">
-      <div className="px-2 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between">
-        <span className="text-xs font-semibold text-slate-700">{title}</span>
-        {stats && (
-          <span className="text-[10px] text-slate-500">
-            {stats.width}×{stats.height}
-          </span>
-        )}
-      </div>
-      <div style={{ height }} className="flex items-center justify-center">
-        {state === "loading" && (
-          <Loader2 className="h-5 w-5 animate-spin text-slate-400" />
-        )}
-        {state === "error" && (
-          <p className="text-[11px] text-red-500 px-3 text-center">{error}</p>
-        )}
-        <canvas
-          ref={canvasRef}
-          style={{
-            display: state === "ready" ? "block" : "none",
-            maxWidth: "100%",
-            maxHeight: "100%",
-            imageRendering: "pixelated",
-          }}
-        />
-      </div>
-      {stats && state === "ready" && (
-        <div className="px-2 py-1 text-[10px] text-slate-500 border-t border-slate-200 bg-white">
-          min {stats.min.toFixed(2)} · max {stats.max.toFixed(2)}
-        </div>
-      )}
-    </div>
-  );
 }
 
 export default function FloodEventsPage() {
@@ -418,6 +592,7 @@ export default function FloodEventsPage() {
   const [successMsg, setSuccessMsg] = useState("");
   const [currentUser, setCurrentUser] = useState(null);
   const [isUserLoading, setIsUserLoading] = useState(true);
+  const [isExporting, setIsExporting] = useState(false);
 
   const [selectedEvent, setSelectedEvent] = useState(null);
   const [blobInfo, setBlobInfo] = useState(null);
@@ -492,6 +667,18 @@ export default function FloodEventsPage() {
   const handleLogout = async () => {
     await supabase.auth.signOut();
     navigate("/login");
+  };
+
+  const handleExport = async (exportFn) => {
+    setIsExporting(true);
+    try {
+      await exportFn();
+    } catch (error) {
+      console.error(error);
+      toast.error("Report Failed", { description: error.message });
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   const handleInputChange = (e) => {
@@ -569,6 +756,9 @@ export default function FloodEventsPage() {
       const data = await response.json();
       if (!response.ok)
         throw new Error(data.detail || "Failed to upload event data.");
+
+      // Blobs may have been overwritten, so drop the cached file info
+      BLOB_INFO_CACHE.clear();
 
       setMetadata(EMPTY_METADATA);
       setFiles({
@@ -881,6 +1071,20 @@ export default function FloodEventsPage() {
         )}
       </div>
 
+      <Button
+        variant="outline"
+        className="w-full gap-2"
+        disabled={isExporting}
+        onClick={() => handleExport(() => exportEventReport(selectedEvent))}
+      >
+        {isExporting ? (
+          <Loader2 className="h-4 w-4 animate-spin" />
+        ) : (
+          <FileSpreadsheet className="h-4 w-4 text-green-600" />
+        )}
+        Download Excel Report
+      </Button>
+
       <div>
         <h4 className="text-sm font-semibold text-slate-900 mb-3">
           Impact Summary
@@ -977,7 +1181,9 @@ export default function FloodEventsPage() {
         </div>
       </div>
 
-      {/* Azure Blob spatial files with inline preview + download */}
+      <EventInfrastructure key={selectedEvent.id} event={selectedEvent} />
+
+      {/* Azure Blob spatial files with download */}
       <div>
         <h4 className="text-sm font-semibold text-slate-900 mb-3 flex items-center gap-2">
           <Database className="h-4 w-4" /> Spatial Data (Azure Blob)
@@ -985,7 +1191,7 @@ export default function FloodEventsPage() {
         {blobLoading ? (
           <div className="space-y-3">
             {[1, 2, 3].map((i) => (
-              <Skeleton key={i} className="h-64 w-full" />
+              <Skeleton key={i} className="h-24 w-full" />
             ))}
           </div>
         ) : !blobInfo ? (
@@ -1001,57 +1207,48 @@ export default function FloodEventsPage() {
               return (
                 <div
                   key={key}
-                  className="rounded-lg border border-slate-200 p-3 flex flex-col gap-3"
+                  className="rounded-lg border border-slate-200 p-3 flex items-start justify-between gap-3"
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <p className="text-sm font-semibold text-slate-900">
-                          {meta.title}
-                        </p>
-                        <Badge
-                          variant="outline"
-                          className={
-                            isAvailable
-                              ? "text-green-700 border-green-200 bg-green-50"
-                              : "text-red-700 border-red-200 bg-red-50"
-                          }
-                        >
-                          {isAvailable ? "Available" : info.status || "Missing"}
-                        </Badge>
-                      </div>
-                      <p className="text-xs text-slate-500 mt-1">{meta.desc}</p>
-                      <p className="text-[11px] font-mono text-slate-400 mt-1 truncate">
-                        events/{getEventKey(selectedEvent)}/{meta.name}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <p className="text-sm font-semibold text-slate-900">
+                        {meta.title}
                       </p>
+                      <Badge
+                        variant="outline"
+                        className={
+                          isAvailable
+                            ? "text-green-700 border-green-200 bg-green-50"
+                            : "text-red-700 border-red-200 bg-red-50"
+                        }
+                      >
+                        {isAvailable ? "Available" : info.status || "Missing"}
+                      </Badge>
                     </div>
-                    <div className="flex flex-col items-end gap-1 shrink-0">
-                      {isAvailable && (
-                        <span className="text-[11px] text-slate-500">
-                          {formatBytes(info.size)}
-                        </span>
-                      )}
-                      {isAvailable && info.url && (
-                        <a
-                          href={info.url}
-                          target="_blank"
-                          rel="noreferrer"
-                          download={meta.name}
-                          className="inline-flex items-center gap-1 text-xs text-blue-600 hover:text-blue-800 font-medium"
-                        >
-                          <Download className="h-3.5 w-3.5" />
-                          Download
-                        </a>
-                      )}
-                    </div>
+                    <p className="text-xs text-slate-500 mt-1">{meta.desc}</p>
+                    <p className="text-[11px] font-mono text-slate-400 mt-1 truncate">
+                      events/{getEventKey(selectedEvent)}/{meta.name}
+                    </p>
                   </div>
-                  {isAvailable && info.url && (
-                    <TiffPreview
-                      url={info.url}
-                      title={meta.name}
-                      height={320}
-                    />
-                  )}
+                  <div className="flex flex-col items-end gap-1 shrink-0">
+                    {isAvailable && (
+                      <span className="text-[11px] text-slate-500">
+                        {formatBytes(info.size)}
+                      </span>
+                    )}
+                    {isAvailable && info.url && (
+                      <a
+                        href={info.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        download={meta.name}
+                        className="inline-flex items-center gap-1 text-xs text-blue-600 hover:text-blue-800 font-medium"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Download
+                      </a>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -1077,7 +1274,7 @@ export default function FloodEventsPage() {
         <Sidebar className="bg-slate-900 border-r border-slate-800 [&_[data-sidebar=sidebar]]:bg-slate-900 [&_[data-sidebar=sidebar]]:border-slate-800">
           <SidebarHeader className="h-20 border-b border-slate-800 p-0 bg-slate-900">
             <div className="flex h-full w-full items-center px-4">
-              <Map className="h-8 w-8 text-blue-500 mr-3 shrink-0" />
+              <MapIcon className="h-8 w-8 text-blue-500 mr-3 shrink-0" />
               <span className="text-xl font-extrabold tracking-tight uppercase text-white">
                 ABENIDA
               </span>
@@ -1170,6 +1367,21 @@ export default function FloodEventsPage() {
               </div>
             </div>
             <div className="flex items-center gap-3">
+              <Button
+                onClick={() =>
+                  handleExport(() => exportSummaryReport(dbEvents))
+                }
+                disabled={isExporting || isLoading || dbEvents.length === 0}
+                variant="outline"
+                className="gap-2"
+              >
+                {isExporting ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <FileSpreadsheet size={16} />
+                )}
+                <span className="hidden sm:inline">Excel Report</span>
+              </Button>
               <Button
                 onClick={() => setIsUploadOpen(true)}
                 variant="outline"

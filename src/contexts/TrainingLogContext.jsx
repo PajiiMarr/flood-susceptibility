@@ -1,3 +1,4 @@
+// src/contexts/TrainingLogContext.jsx
 import React, {
   createContext,
   useContext,
@@ -22,6 +23,9 @@ export function useTrainingLog() {
     throw new Error("useTrainingLog must be used within TrainingLogProvider");
   return ctx;
 }
+
+const isFailed = (s) => typeof s === "string" && s.startsWith("Failed");
+const isFinished = (s) => s === "done" || isFailed(s);
 
 function loadSession() {
   try {
@@ -111,15 +115,19 @@ export function TrainingLogProvider({ children }) {
     setIsLogPanelOpen(true);
   }, []);
 
+  // Terminate the terminal: stop the stream and reset the session (manual only)
   const clearTraining = useCallback(() => {
     setRetrainEventKey("");
     setRetrainStatus(null);
     setRetrainLogs([]);
   }, []);
 
-  // SSE listener
+  // SSE listener (skipped for finished sessions restored from storage)
   useEffect(() => {
-    if (!retrainEventKey) return;
+    if (!retrainEventKey || isFinished(retrainStatus)) return;
+
+    // The server replays the full log from the start, so drop any stale copy
+    setRetrainLogs([]);
 
     const eventSource = new EventSource(
       `${API_BASE_URL}/api/events/logs/${retrainEventKey}`,
@@ -138,24 +146,21 @@ export function TrainingLogProvider({ children }) {
       }
       if (data.status) {
         setRetrainStatus(data.status);
-        if (data.status === "done") {
-          eventSource.close();
-          setTimeout(() => {
-            setRetrainEventKey("");
-            setRetrainLogs([]);
-          }, 5000);
-        } else if (data.status.startsWith("Failed")) {
-          eventSource.close();
-        }
+        // Terminal status: close so EventSource doesn't reconnect
+        if (isFinished(data.status)) eventSource.close();
       }
     };
 
+    // Connection lost: stop reconnecting and mark the run as failed
     eventSource.onerror = () => {
-      console.error("SSE connection lost");
       eventSource.close();
+      setRetrainStatus((s) =>
+        isFinished(s) ? s : "Failed: lost connection to server",
+      );
     };
 
     return () => eventSource.close();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [retrainEventKey]);
 
   // Auto-scroll terminal
@@ -252,6 +257,7 @@ function TrainingLogPanel() {
     isDragging,
     logContainerRef,
     handleDragStart,
+    clearTraining,
   } = useTrainingLog();
 
   const [sidebarWidth, setSidebarWidth] = useState(0);
@@ -260,11 +266,7 @@ function TrainingLogPanel() {
   useEffect(() => {
     const measure = () => {
       const sidebar = document.querySelector('[data-sidebar="sidebar"]');
-      if (sidebar) {
-        setSidebarWidth(sidebar.getBoundingClientRect().width);
-      } else {
-        setSidebarWidth(0);
-      }
+      setSidebarWidth(sidebar ? sidebar.getBoundingClientRect().width : 0);
     };
 
     measure();
@@ -284,6 +286,7 @@ function TrainingLogPanel() {
   if (location.pathname !== "/events") return null;
 
   const hasActiveTraining = !!retrainEventKey;
+  const running = hasActiveTraining && !isFinished(retrainStatus);
 
   return (
     <div
@@ -309,7 +312,7 @@ function TrainingLogPanel() {
 
       <div className="flex items-center justify-between px-4 py-2 border-b border-slate-700 shrink-0 bg-slate-900">
         <div className="flex items-center gap-2 min-w-0">
-          {hasActiveTraining && retrainStatus !== "done" ? (
+          {running ? (
             <Loader2 className="h-4 w-4 text-blue-400 shrink-0 animate-spin" />
           ) : (
             <Terminal className="h-4 w-4 text-blue-400 shrink-0" />
@@ -325,30 +328,40 @@ function TrainingLogPanel() {
             )}
           </h3>
           <span
-            className={`ml-1 text-[10px] font-medium px-2 py-0.5 rounded-full shrink-0 ${
+            className={`ml-1 text-[10px] font-medium px-2 py-0.5 rounded-full shrink-0 max-w-[40vw] truncate ${
               retrainStatus === "done"
                 ? "bg-green-500/20 text-green-400"
-                : retrainStatus?.startsWith("Failed")
+                : isFailed(retrainStatus)
                   ? "bg-red-500/20 text-red-400"
                   : hasActiveTraining
                     ? "bg-blue-500/20 text-blue-400"
                     : "bg-slate-500/20 text-slate-400"
             }`}
+            title={retrainStatus || ""}
           >
             {hasActiveTraining ? retrainStatus || "connecting" : "idle"}
           </span>
         </div>
-        <button
-          onClick={() => setIsLogPanelOpen((v) => !v)}
-          className="text-slate-400 hover:text-white transition-colors p-1 rounded hover:bg-slate-800 shrink-0"
-          title={isLogPanelOpen ? "Minimize log panel" : "Expand log panel"}
-        >
-          {isLogPanelOpen ? (
-            <X className="h-4 w-4" />
-          ) : (
-            <Terminal className="h-4 w-4" />
+
+        <div className="flex items-center gap-1 shrink-0">
+          {/* Close: clears the session (stays open after a run until clicked) */}
+          {hasActiveTraining && (
+            <button
+              onClick={clearTraining}
+              className="text-slate-400 hover:text-white transition-colors p-1 rounded hover:bg-slate-800"
+              title="Close and clear"
+            >
+              <X className="h-4 w-4" />
+            </button>
           )}
-        </button>
+          <button
+            onClick={() => setIsLogPanelOpen((v) => !v)}
+            className="text-slate-400 hover:text-white transition-colors p-1 rounded hover:bg-slate-800"
+            title={isLogPanelOpen ? "Minimize log panel" : "Expand log panel"}
+          >
+            <Terminal className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {isLogPanelOpen && (
