@@ -152,11 +152,15 @@ export function TrainingLogProvider({ children }) {
     };
 
     // Connection lost: stop reconnecting and mark the run as failed
+    eventSource.onopen = () => setRetrainLogs([]);
+
     eventSource.onerror = () => {
-      eventSource.close();
-      setRetrainStatus((s) =>
-        isFinished(s) ? s : "Failed: lost connection to server",
-      );
+      // EventSource retries by itself unless it's CLOSED
+      if (eventSource.readyState === EventSource.CLOSED) {
+        setRetrainStatus((s) =>
+          isFinished(s) ? s : "Failed: lost connection to server",
+        );
+      }
     };
 
     return () => eventSource.close();
