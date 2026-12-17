@@ -12,8 +12,21 @@ import {
   ShieldAlert,
   Clock,
   ArrowRight,
+  Loader2,
+  FileSpreadsheet,
 } from "lucide-react";
+import { toast } from "sonner";
 import { supabase } from "@/lib/supabaseClient";
+import {
+  newWorkbook,
+  createSheet,
+  addTitle,
+  addHeaderRow,
+  styleRow,
+  downloadWorkbook,
+  COUNT_FORMAT,
+  DATETIME_FORMAT,
+} from "@/lib/excelReport";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -39,6 +52,78 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar";
 
+// ---------------------------------------------------------------------------
+// Excel report
+// ---------------------------------------------------------------------------
+const userStatus = (u) =>
+  u.banned_until && new Date(u.banned_until) > new Date()
+    ? "Banned"
+    : u.confirmed_at
+      ? "Active"
+      : "Unconfirmed";
+
+async function exportUsersReport(users, filtered) {
+  const workbook = await newWorkbook();
+  const sheet = createSheet(
+    workbook,
+    "Users",
+    [6, 40, 38, 15, 22, 22],
+    "landscape",
+  );
+  addTitle(
+    sheet,
+    "System Users Report",
+    `ABENIDA · Generated ${new Date().toLocaleString()}${filtered ? " · Filtered by search" : ""}`,
+  );
+  addHeaderRow(sheet, [
+    "No.",
+    "Email",
+    "User ID",
+    "Status",
+    "Joined At",
+    "Last Sign In",
+  ]);
+
+  const firstDataRow = sheet.rowCount + 1;
+  users.forEach((u, i) => {
+    const row = sheet.addRow([
+      i + 1,
+      u.email,
+      u.id,
+      userStatus(u),
+      u.created_at ? new Date(u.created_at) : "N/A",
+      u.last_sign_in_at ? new Date(u.last_sign_in_at) : "Never",
+    ]);
+    styleRow(row);
+    row.getCell(5).numFmt = DATETIME_FORMAT;
+    row.getCell(6).numFmt = DATETIME_FORMAT;
+  });
+  const lastDataRow = sheet.rowCount;
+
+  // Totals by status (live formulas)
+  sheet.addRow([]);
+  ["Active", "Unconfirmed", "Banned"].forEach((s) => {
+    const row = sheet.addRow(["", `${s} users`]);
+    row.getCell(3).value = {
+      formula: `COUNTIF(D${firstDataRow}:D${lastDataRow},"${s}")`,
+      result: users.filter((u) => userStatus(u) === s).length,
+    };
+    row.getCell(3).numFmt = COUNT_FORMAT;
+    row.getCell(3).alignment = { horizontal: "left" };
+    styleRow(row, { bold: true });
+  });
+  const total = sheet.addRow(["", "Total users"]);
+  total.getCell(3).value = {
+    formula: `COUNTA(B${firstDataRow}:B${lastDataRow})`,
+    result: users.length,
+  };
+  total.getCell(3).numFmt = COUNT_FORMAT;
+  total.getCell(3).alignment = { horizontal: "left" };
+  styleRow(total, { bold: true });
+
+  await downloadWorkbook(workbook, "users_report.xlsx");
+}
+
 export default function UsersPage() {
   const navigate = useNavigate();
   const [users, setUsers] = useState([]);
@@ -47,11 +132,14 @@ export default function UsersPage() {
   const [errorMsg, setErrorMsg] = useState("");
   const [currentUser, setCurrentUser] = useState(null);
   const [isUserLoading, setIsUserLoading] = useState(true);
+  const [isExporting, setIsExporting] = useState(false);
 
   useEffect(() => {
     const fetchUser = async () => {
       try {
-        const { data: { user } } = await supabase.auth.getUser();
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
         setCurrentUser(user);
       } catch (error) {
         console.error("Error fetching user:", error);
@@ -113,6 +201,18 @@ export default function UsersPage() {
   const filteredUsers = users.filter((user) =>
     user.email?.toLowerCase().includes(searchQuery.toLowerCase()),
   );
+
+  const handleExport = async () => {
+    setIsExporting(true);
+    try {
+      await exportUsersReport(filteredUsers, searchQuery.trim() !== "");
+    } catch (error) {
+      console.error(error);
+      toast.error("Report Failed", { description: error.message });
+    } finally {
+      setIsExporting(false);
+    }
+  };
 
   return (
     <SidebarProvider>
@@ -216,16 +316,36 @@ export default function UsersPage() {
                 </h2>
               </div>
             </div>
-            <Button
-              onClick={() => navigate("/")}
-              className="bg-blue-600 hover:bg-blue-700 text-white gap-2 group"
-            >
-              Open Map{" "}
-              <ArrowRight
-                size={16}
-                className="group-hover:translate-x-1 transition-transform"
-              />
-            </Button>
+            <div className="flex items-center gap-3">
+              <Button
+                onClick={handleExport}
+                disabled={
+                  isExporting ||
+                  isLoading ||
+                  !!errorMsg ||
+                  filteredUsers.length === 0
+                }
+                variant="outline"
+                className="gap-2"
+              >
+                {isExporting ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <FileSpreadsheet size={16} />
+                )}
+                <span className="hidden sm:inline">Excel Report</span>
+              </Button>
+              <Button
+                onClick={() => navigate("/")}
+                className="bg-blue-600 hover:bg-blue-700 text-white gap-2 group"
+              >
+                Open Map{" "}
+                <ArrowRight
+                  size={16}
+                  className="group-hover:translate-x-1 transition-transform"
+                />
+              </Button>
+            </div>
           </header>
 
           <div className="p-4 sm:p-8 space-y-8 max-w-7xl mx-auto">

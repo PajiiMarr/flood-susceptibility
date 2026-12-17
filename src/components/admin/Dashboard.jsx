@@ -14,8 +14,21 @@ import {
   Layers,
   Trophy,
   ChevronDown,
+  Loader2,
+  FileSpreadsheet,
 } from "lucide-react";
+import { toast } from "sonner";
 import { supabase } from "@/lib/supabaseClient";
+import {
+  newWorkbook,
+  createSheet,
+  addTitle,
+  addHeaderRow,
+  styleRow,
+  downloadWorkbook,
+  COUNT_FORMAT,
+  DECIMAL_FORMAT,
+} from "@/lib/excelReport";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -127,6 +140,80 @@ const metricEntries = (row) =>
       )
     : [];
 
+// ---------------------------------------------------------------------------
+// Excel report: Summary (one row per category) + All Models (every metric)
+// ---------------------------------------------------------------------------
+async function exportModelReport(categories) {
+  const workbook = await newWorkbook();
+  const generated = new Date().toLocaleString();
+
+  // Sheet 1: one row per category
+  const summary = createSheet(
+    workbook,
+    "Summary",
+    [30, 10, 40, 12],
+    "portrait",
+  );
+  addTitle(
+    summary,
+    "Model Performance Summary",
+    `Zamboanga City · Generated ${generated}`,
+  );
+  addHeaderRow(summary, ["Category", "Models", "Best Algorithm", "Best AUC"]);
+  categories.forEach((c) => {
+    const row = summary.addRow([c.name, c.models, c.best, c.aucValue ?? "N/A"]);
+    styleRow(row);
+    row.getCell(2).numFmt = COUNT_FORMAT;
+    if (c.aucValue !== null) row.getCell(4).numFmt = DECIMAL_FORMAT;
+  });
+
+  // Sheet 2: every model in every category, with all metric columns
+  const rows = categories.flatMap((c) =>
+    c.ranked.map((m, i) => ({ c, m, rank: m.auc !== null ? i + 1 : "" })),
+  );
+  const metricKeys = [
+    ...new Set(rows.flatMap((r) => metricEntries(r.m.row).map(([k]) => k))),
+  ];
+  const widths = [26, 30, 28, 8, ...metricKeys.map(() => 14)];
+  const detail = createSheet(workbook, "All Models", widths, "landscape");
+  addTitle(
+    detail,
+    "All Models by Category",
+    `Ranked by AUC · Generated ${generated}`,
+  );
+  addHeaderRow(detail, [
+    "Category",
+    "Model",
+    "Model ID",
+    "Rank",
+    ...metricKeys.map(prettyKey),
+  ]);
+  rows.forEach(({ c, m, rank }) => {
+    const row = detail.addRow([
+      c.name,
+      m.label,
+      m.id,
+      rank,
+      ...metricKeys.map((k) => {
+        const v = m.row?.[k];
+        if (v === undefined || v === null || v === "") return "";
+        const n = Number(v);
+        return Number.isFinite(n) ? n : String(v);
+      }),
+    ]);
+    styleRow(row);
+    metricKeys.forEach((k, i) => {
+      const cell = row.getCell(i + 5);
+      if (typeof cell.value === "number")
+        cell.numFmt = Number.isInteger(cell.value)
+          ? COUNT_FORMAT
+          : DECIMAL_FORMAT;
+    });
+  });
+
+  await downloadWorkbook(workbook, "model_performance_report.xlsx");
+}
+
 export default function Dashboard() {
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState("overview");
@@ -141,6 +228,7 @@ export default function Dashboard() {
   const [isMobile, setIsMobile] = useState(false);
   const [selectedCat, setSelectedCat] = useState(null);
   const [expanded, setExpanded] = useState(new Set());
+  const [isExporting, setIsExporting] = useState(false);
 
   useEffect(() => {
     const onResize = () => setIsMobile(window.innerWidth < 768);
@@ -245,6 +333,18 @@ export default function Dashboard() {
       }),
     [events],
   );
+
+  const handleExport = async () => {
+    setIsExporting(true);
+    try {
+      await exportModelReport(categories);
+    } catch (error) {
+      console.error(error);
+      toast.error("Report Failed", { description: error.message });
+    } finally {
+      setIsExporting(false);
+    }
+  };
 
   const stats = useMemo(() => {
     const totalModels = categories.reduce((n, c) => n + c.models, 0);
@@ -545,16 +645,31 @@ export default function Dashboard() {
                 </h2>
               </div>
             </div>
-            <Button
-              onClick={() => navigate("/")}
-              className="bg-blue-600 hover:bg-blue-700 text-white gap-2 group"
-            >
-              Open Map{" "}
-              <ArrowRight
-                size={16}
-                className="group-hover:translate-x-1 transition-transform"
-              />
-            </Button>
+            <div className="flex items-center gap-3">
+              <Button
+                onClick={handleExport}
+                disabled={isExporting || isLoading || categories.length === 0}
+                variant="outline"
+                className="gap-2"
+              >
+                {isExporting ? (
+                  <Loader2 size={16} className="animate-spin" />
+                ) : (
+                  <FileSpreadsheet size={16} />
+                )}
+                <span className="hidden sm:inline">Excel Report</span>
+              </Button>
+              <Button
+                onClick={() => navigate("/")}
+                className="bg-blue-600 hover:bg-blue-700 text-white gap-2 group"
+              >
+                Open Map{" "}
+                <ArrowRight
+                  size={16}
+                  className="group-hover:translate-x-1 transition-transform"
+                />
+              </Button>
+            </div>
           </header>
 
           <div className="p-8 space-y-8 max-w-7xl mx-auto">
