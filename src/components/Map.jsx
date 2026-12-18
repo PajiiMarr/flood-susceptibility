@@ -21,6 +21,19 @@ import booleanPointInPolygon from "@turf/boolean-point-in-polygon";
 import * as XLSX from "xlsx";
 import * as geotiff from "geotiff";
 import proj4 from "proj4";
+import { toast } from "sonner";
+
+// Printable Excel report helpers
+import {
+  newWorkbook,
+  createSheet,
+  addTitle,
+  addHeaderRow,
+  styleRow,
+  downloadWorkbook,
+  COUNT_FORMAT,
+  DECIMAL_FORMAT,
+} from "@/lib/excelReport";
 
 // UI Components
 import { Skeleton } from "@/components/ui/skeleton";
@@ -66,6 +79,8 @@ import {
   Map as MapIcon,
   Settings2,
   X,
+  FileSpreadsheet,
+  Loader2,
 } from "lucide-react";
 
 import {
@@ -1192,6 +1207,562 @@ function buildPolygonTester(feature) {
     }
     return false;
   };
+}
+
+// ==========================================
+// EXCEL REPORT (printable, uses shared excelReport helpers)
+// ==========================================
+const RISK_ORDER = ["Very High Risk", "High Risk", "Medium Risk", "Low Risk"];
+const COORD_FORMAT = "0.00000";
+const PERCENT_FORMAT = "0.0%";
+
+function eventDisplayName(ev) {
+  if (!ev || ev === "overall") return "Overall";
+  return ev.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+// Adds a bold "label | value" row
+function addKeyValueRow(sheet, label, value, numFmt) {
+  const row = sheet.addRow([label, value ?? "N/A"]);
+  styleRow(row);
+  row.getCell(1).font = { bold: true };
+  row.getCell(2).alignment = {
+    vertical: "top",
+    horizontal: "left",
+    wrapText: true,
+  };
+  if (numFmt && typeof value === "number") row.getCell(2).numFmt = numFmt;
+  return row;
+}
+
+async function exportMapReport({
+  barangayData,
+  facilities = [],
+  evacuationCenters = [],
+  selectedEvent,
+  selectedBarangay,
+  facilitiesInBarangay = [],
+  barangayRasterStats,
+  selectedPixel,
+  pixelResult,
+  simulationOverride,
+  nearest,
+}) {
+  const features = (barangayData?.features || []).filter((f) => f.geometry);
+  if (features.length === 0) throw new Error("Barangay data is not loaded yet.");
+
+  const workbook = await newWorkbook();
+  const generated = new Date().toLocaleString();
+  const eventName = eventDisplayName(selectedEvent);
+
+  // ---- Locate every point in a barangay (bbox-prefiltered) ----
+  const testers = features.map((f) => ({
+    name: f.properties?.adm4_name || "",
+    test: buildPolygonTester(f),
+  }));
+  const locate = (lat, lon) => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return "Unknown";
+    const hit = testers.find((t) => t.test(lon, lat));
+    return hit ? hit.name : "Outside barangays";
+  };
+
+  const healthRows = (facilities || []).map((f) => ({
+    ...f,
+    barangay: locate(Number(f.lat), Number(f.lon)),
+  }));
+  const evacRows = (evacuationCenters || []).map((c) => {
+    const lat = c.latitude == null ? NaN : Number(c.latitude);
+    const lon = c.longitude == null ? NaN : Number(c.longitude);
+    return { ...c, lat, lon, barangay: locate(lat, lon) };
+  });
+
+  const healthByBrgy = {};
+  healthRows.forEach((f) => {
+    healthByBrgy[f.barangay] = (healthByBrgy[f.barangay] || 0) + 1;
+  });
+  const evacByBrgy = {};
+  evacRows.forEach((c) => {
+    evacByBrgy[c.barangay] = (evacByBrgy[c.barangay] || 0) + 1;
+  });
+
+  const brgyRows = features.map((f) => {
+    const p = f.properties || {};
+    const name = p.adm4_name || "";
+    return {
+      name,
+      risk: p.fsi_risk || "Low Risk",
+      probability:
+        typeof p.fsi_probability === "number" ? p.fsi_probability : null,
+      population: typeof p.population === "number" ? p.population : null,
+      health: healthByBrgy[name] || 0,
+      evac: evacByBrgy[name] || 0,
+    };
+  });
+
+  // =========================================================
+  // Sheet 1: Summary
+  // =========================================================
+  const summary = createSheet(
+    workbook,
+    "Summary",
+    [34, 22, 18, 18],
+    "portrait",
+  );
+  addTitle(
+    summary,
+    "Flood Susceptibility Map Report",
+    `Zamboanga City · ${eventName} · Generated ${generated}`,
+  );
+  addKeyValueRow(summary, "Event", eventName);
+  addKeyValueRow(summary, "Model", DEFAULT_FSI_MODEL);
+  addKeyValueRow(summary, "Total Barangays", brgyRows.length, COUNT_FORMAT);
+  addKeyValueRow(
+    summary,
+    "Total Population",
+    brgyRows.reduce((n, b) => n + (b.population || 0), 0),
+    COUNT_FORMAT,
+  );
+  addKeyValueRow(
+    summary,
+    "Health Facilities",
+    healthRows.length,
+    COUNT_FORMAT,
+  );
+  addKeyValueRow(
+    summary,
+    "Evacuation Centers",
+    evacRows.length,
+    COUNT_FORMAT,
+  );
+  summary.addRow([]);
+
+  addHeaderRow(summary, [
+    "Risk Level",
+    "Barangays",
+    "Population",
+    "% of Population",
+  ]);
+  const riskFirst = summary.rowCount + 1;
+  const totalPop = brgyRows.reduce((n, b) => n + (b.population || 0), 0);
+  RISK_ORDER.forEach((risk) => {
+    const group = brgyRows.filter((b) => b.risk === risk);
+    const pop = group.reduce((n, b) => n + (b.population || 0), 0);
+    const row = summary.addRow([
+      risk,
+      group.length,
+      pop,
+      totalPop > 0 ? pop / totalPop : 0,
+    ]);
+    styleRow(row);
+    row.getCell(2).numFmt = COUNT_FORMAT;
+    row.getCell(3).numFmt = COUNT_FORMAT;
+    row.getCell(4).numFmt = PERCENT_FORMAT;
+  });
+  const riskLast = summary.rowCount;
+  const totalRow = summary.addRow(["TOTAL"]);
+  totalRow.getCell(2).value = {
+    formula: `SUM(B${riskFirst}:B${riskLast})`,
+    result: brgyRows.length,
+  };
+  totalRow.getCell(3).value = {
+    formula: `SUM(C${riskFirst}:C${riskLast})`,
+    result: totalPop,
+  };
+  totalRow.getCell(4).value = {
+    formula: `SUM(D${riskFirst}:D${riskLast})`,
+    result: totalPop > 0 ? 1 : 0,
+  };
+  totalRow.getCell(2).numFmt = COUNT_FORMAT;
+  totalRow.getCell(3).numFmt = COUNT_FORMAT;
+  totalRow.getCell(4).numFmt = PERCENT_FORMAT;
+  styleRow(totalRow, { bold: true });
+
+  summary.addRow([]);
+  summary.addRow([`Generated: ${generated}`]);
+  summary.addRow([]);
+  summary.addRow(["Prepared by:", "Noted by:"]);
+  summary.addRow([]);
+  summary.addRow(["_________________________", "_________________________"]);
+
+  // =========================================================
+  // Sheet 2: Barangays (ranked by probability)
+  // =========================================================
+  const sortedBrgys = [...brgyRows].sort((a, b) => {
+    const pa = a.probability ?? -1;
+    const pb = b.probability ?? -1;
+    if (pb !== pa) return pb - pa;
+    return a.name.localeCompare(b.name);
+  });
+  const brgySheet = createSheet(
+    workbook,
+    "Barangays",
+    [8, 32, 16, 18, 16, 18, 18],
+    "landscape",
+  );
+  addTitle(
+    brgySheet,
+    "Barangay Flood Susceptibility",
+    `${eventName} · Ranked by flood probability · Generated ${generated}`,
+  );
+  const brgyHeader = addHeaderRow(brgySheet, [
+    "Rank",
+    "Barangay",
+    "Population",
+    "FSI Risk",
+    "Probability (%)",
+    "Health Facilities",
+    "Evacuation Centers",
+  ]);
+  if (brgyHeader?.number)
+    brgySheet.pageSetup.printTitlesRow = `${brgyHeader.number}:${brgyHeader.number}`;
+  const brgyFirst = brgySheet.rowCount + 1;
+  sortedBrgys.forEach((b, i) => {
+    const row = brgySheet.addRow([
+      i + 1,
+      b.name,
+      b.population ?? "N/A",
+      b.risk,
+      b.probability != null ? b.probability * 100 : "N/A",
+      b.health,
+      b.evac,
+    ]);
+    styleRow(row);
+    if (b.population != null) row.getCell(3).numFmt = COUNT_FORMAT;
+    if (b.probability != null) row.getCell(5).numFmt = DECIMAL_FORMAT;
+    row.getCell(6).numFmt = COUNT_FORMAT;
+    row.getCell(7).numFmt = COUNT_FORMAT;
+  });
+  const brgyLast = brgySheet.rowCount;
+  const brgyTotal = brgySheet.addRow(["", "TOTAL"]);
+  [
+    [3, totalPop],
+    [6, healthRows.length],
+    [7, evacRows.length],
+  ].forEach(([col, result]) => {
+    const letter = brgySheet.getColumn(col).letter;
+    brgyTotal.getCell(col).value = {
+      formula: `SUM(${letter}${brgyFirst}:${letter}${brgyLast})`,
+      result,
+    };
+    brgyTotal.getCell(col).numFmt = COUNT_FORMAT;
+  });
+  styleRow(brgyTotal, { bold: true });
+
+  // =========================================================
+  // Sheet 3: Health Facilities
+  // =========================================================
+  const facSheet = createSheet(
+    workbook,
+    "Health Facilities",
+    [6, 38, 18, 26, 36, 18, 32, 12, 12],
+    "landscape",
+  );
+  addTitle(
+    facSheet,
+    "Health Facilities",
+    `Zamboanga City · Generated ${generated}`,
+  );
+  const facHeader = addHeaderRow(facSheet, [
+    "No.",
+    "Name",
+    "Type",
+    "Barangay",
+    "Street / Address",
+    "Phone",
+    "Website",
+    "Latitude",
+    "Longitude",
+  ]);
+  if (facHeader?.number)
+    facSheet.pageSetup.printTitlesRow = `${facHeader.number}:${facHeader.number}`;
+  if (healthRows.length === 0) {
+    styleRow(facSheet.addRow(["", "No health facilities loaded."]));
+  } else {
+    [...healthRows]
+      .sort(
+        (a, b) =>
+          (a.type || "").localeCompare(b.type || "") ||
+          (a.name || "").localeCompare(b.name || ""),
+      )
+      .forEach((f, i) => {
+        const row = facSheet.addRow([
+          i + 1,
+          f.name,
+          f.type || "N/A",
+          f.barangay,
+          [f.addr_street, f.addr_city].filter(Boolean).join(", ") || "N/A",
+          f.phone || "N/A",
+          f.website || "N/A",
+          Number.isFinite(Number(f.lat)) ? Number(f.lat) : "N/A",
+          Number.isFinite(Number(f.lon)) ? Number(f.lon) : "N/A",
+        ]);
+        styleRow(row);
+        row.getCell(8).numFmt = COORD_FORMAT;
+        row.getCell(9).numFmt = COORD_FORMAT;
+      });
+  }
+
+  // =========================================================
+  // Sheet 4: Evacuation Centers
+  // =========================================================
+  const evacSheet = createSheet(
+    workbook,
+    "Evacuation Centers",
+    [6, 10, 36, 16, 26, 32, 26, 14, 30, 12, 12],
+    "landscape",
+  );
+  addTitle(
+    evacSheet,
+    "Evacuation Centers",
+    `Zamboanga City · Generated ${generated}`,
+  );
+  const evacHeader = addHeaderRow(evacSheet, [
+    "No.",
+    "Center No.",
+    "Name",
+    "District",
+    "Barangay (by location)",
+    "Location",
+    "Proximity",
+    "Floor Area (sqm)",
+    "Remarks",
+    "Latitude",
+    "Longitude",
+  ]);
+  if (evacHeader?.number)
+    evacSheet.pageSetup.printTitlesRow = `${evacHeader.number}:${evacHeader.number}`;
+  if (evacRows.length === 0) {
+    styleRow(evacSheet.addRow(["", "", "No evacuation centers loaded."]));
+  } else {
+    const evacFirst = evacSheet.rowCount + 1;
+    [...evacRows]
+      .sort((a, b) => Number(a.center_no) - Number(b.center_no))
+      .forEach((c, i) => {
+        const row = evacSheet.addRow([
+          i + 1,
+          c.center_no ?? "N/A",
+          c.name,
+          c.district || "N/A",
+          c.barangay,
+          c.location || "N/A",
+          c.proximity || "N/A",
+          c.floor_area_sqm != null ? Number(c.floor_area_sqm) : "N/A",
+          c.remarks || "",
+          Number.isFinite(c.lat) ? c.lat : "N/A",
+          Number.isFinite(c.lon) ? c.lon : "N/A",
+        ]);
+        styleRow(row);
+        if (c.floor_area_sqm != null) row.getCell(8).numFmt = DECIMAL_FORMAT;
+        row.getCell(10).numFmt = COORD_FORMAT;
+        row.getCell(11).numFmt = COORD_FORMAT;
+      });
+    const evacLast = evacSheet.rowCount;
+    const evacTotal = evacSheet.addRow(["", "", "TOTAL CENTERS"]);
+    evacTotal.getCell(4).value = {
+      formula: `COUNTA(C${evacFirst}:C${evacLast})`,
+      result: evacRows.length,
+    };
+    evacTotal.getCell(4).numFmt = COUNT_FORMAT;
+    evacTotal.getCell(4).alignment = { horizontal: "left" };
+    styleRow(evacTotal, { bold: true });
+  }
+
+  // =========================================================
+  // Sheet 5: Selected Barangay (only when one is selected)
+  // =========================================================
+  if (selectedBarangay) {
+    const sel = createSheet(
+      workbook,
+      "Selected Barangay",
+      [34, 30, 24, 40, 20],
+      "portrait",
+    );
+    addTitle(
+      sel,
+      `Barangay ${selectedBarangay.name}`,
+      `${eventName} · Generated ${generated}`,
+    );
+    addKeyValueRow(sel, "Barangay", selectedBarangay.name);
+    addKeyValueRow(
+      sel,
+      "Flood Susceptibility",
+      selectedBarangay.risk || "N/A",
+    );
+    addKeyValueRow(
+      sel,
+      "Probability (%)",
+      typeof selectedBarangay.probability === "number"
+        ? selectedBarangay.probability * 100
+        : "N/A",
+      DECIMAL_FORMAT,
+    );
+    addKeyValueRow(
+      sel,
+      "Population",
+      selectedBarangay.population != null ? selectedBarangay.population : "N/A",
+      COUNT_FORMAT,
+    );
+    addKeyValueRow(
+      sel,
+      "Assessment",
+      FSI_MESSAGES[selectedBarangay.risk] ||
+        "Flood susceptibility data unavailable for this area.",
+    );
+    if (barangayRasterStats) {
+      addKeyValueRow(
+        sel,
+        `${barangayRasterStats.layerName} (Min)${barangayRasterStats.unit ? ` [${barangayRasterStats.unit.trim()}]` : ""}`,
+        barangayRasterStats.min,
+        DECIMAL_FORMAT,
+      );
+      addKeyValueRow(
+        sel,
+        `${barangayRasterStats.layerName} (Max)${barangayRasterStats.unit ? ` [${barangayRasterStats.unit.trim()}]` : ""}`,
+        barangayRasterStats.max,
+        DECIMAL_FORMAT,
+      );
+    }
+    sel.addRow([]);
+    const selTitle = sel.addRow([
+      `Facilities in ${selectedBarangay.name} (${facilitiesInBarangay.length})`,
+    ]);
+    selTitle.getCell(1).font = { bold: true };
+    addHeaderRow(sel, [
+      "Name",
+      "Type",
+      "District",
+      "Address / Location",
+      "Phone",
+    ]);
+    if (facilitiesInBarangay.length === 0) {
+      styleRow(
+        sel.addRow(["No matching facilities found in this barangay.", "", "", "", ""]),
+      );
+    } else {
+      facilitiesInBarangay.forEach((f) => {
+        const isEvac =
+          Boolean(f._evac) || f.type === EVACUATION_CENTER_TYPE;
+        styleRow(
+          sel.addRow([
+            f.name,
+            isEvac ? EVACUATION_CENTER_TYPE : f.type || "N/A",
+            isEvac ? f._evac?.district || "N/A" : f.addr_city || "N/A",
+            isEvac
+              ? f._evac?.location || "N/A"
+              : f.addr_street || "N/A",
+            isEvac ? "N/A" : f.phone || "N/A",
+          ]),
+        );
+      });
+    }
+  }
+
+  // =========================================================
+  // Sheet 6: Selected Pixel (only when one is selected)
+  // =========================================================
+  if (selectedPixel) {
+    const pix = createSheet(workbook, "Selected Pixel", [34, 30], "portrait");
+    addTitle(
+      pix,
+      "Pixel Prediction",
+      `${eventName} · Generated ${generated}`,
+    );
+    addKeyValueRow(pix, "Latitude", selectedPixel.lat, COORD_FORMAT);
+    addKeyValueRow(pix, "Longitude", selectedPixel.lng, COORD_FORMAT);
+    addKeyValueRow(pix, "Barangay", locate(selectedPixel.lat, selectedPixel.lng));
+    const base = pixelResult?.base;
+    const sim = pixelResult?.sim;
+    addKeyValueRow(
+      pix,
+      "Baseline Probability (%)",
+      typeof base?.probability === "number" ? base.probability * 100 : "N/A",
+      DECIMAL_FORMAT,
+    );
+    addKeyValueRow(pix, "Baseline Risk", base?.risk_class || "N/A");
+    if (simulationOverride && sim) {
+      addKeyValueRow(
+        pix,
+        "Simulated Probability (%)",
+        typeof sim.probability === "number" ? sim.probability * 100 : "N/A",
+        DECIMAL_FORMAT,
+      );
+      addKeyValueRow(pix, "Simulated Risk", sim.risk_class || "N/A");
+      if (
+        typeof base?.probability === "number" &&
+        typeof sim.probability === "number"
+      )
+        addKeyValueRow(
+          pix,
+          "Change (percentage points)",
+          (sim.probability - base.probability) * 100,
+          DECIMAL_FORMAT,
+        );
+      pix.addRow([]);
+      addHeaderRow(pix, ["Simulated Adjustment", "Value"]);
+      Object.entries(simulationOverride).forEach(([k, v]) => {
+        const row = pix.addRow([getFactorInfo(k).label, v]);
+        styleRow(row);
+        row.getCell(2).numFmt = DECIMAL_FORMAT;
+        row.getCell(2).alignment = { horizontal: "left" };
+      });
+    }
+  }
+
+  // =========================================================
+  // Sheet 7: Nearest Facilities (only when a routing search is done)
+  // =========================================================
+  if (nearest?.results?.length) {
+    const near = createSheet(
+      workbook,
+      "Nearest Facilities",
+      [8, 40, 24, 14, 16, 40],
+      "landscape",
+    );
+    const o = nearest.origin;
+    addTitle(
+      near,
+      "Nearest Facilities by Road",
+      `From ${o.lat.toFixed(5)}, ${o.lng.toFixed(5)}${
+        nearest.originBarangay ? ` · Barangay ${nearest.originBarangay.name}` : ""
+      } · Generated ${generated}`,
+    );
+    if (nearest.originBarangay) {
+      addKeyValueRow(
+        near,
+        "Origin Flood Susceptibility",
+        nearest.originBarangay.risk || "N/A",
+      );
+      near.addRow([]);
+    }
+    addHeaderRow(near, [
+      "Rank",
+      "Facility",
+      "Type",
+      "Distance (km)",
+      "Travel Time (min)",
+      "Address / Location",
+    ]);
+    nearest.results.forEach((item, i) => {
+      const f = item.facility;
+      const isEvac = Boolean(f._evac) || f.type === EVACUATION_CENTER_TYPE;
+      const row = near.addRow([
+        i + 1,
+        f.name,
+        isEvac ? EVACUATION_CENTER_TYPE : f.type || "N/A",
+        item.distanceMeters / 1000,
+        Math.round(item.durationSeconds / 60),
+        isEvac
+          ? f._evac?.location || "N/A"
+          : [f.addr_street, f.addr_city].filter(Boolean).join(", ") || "N/A",
+      ]);
+      styleRow(row);
+      row.getCell(4).numFmt = DECIMAL_FORMAT;
+      row.getCell(5).numFmt = COUNT_FORMAT;
+    });
+  }
+
+  const suffix = (selectedEvent || "overall").replace(/[^a-z0-9_-]/gi, "_");
+  await downloadWorkbook(workbook, `flood_map_report_${suffix}.xlsx`);
 }
 
 function useBarangayExplanation(barangay, model, event) {
@@ -4203,6 +4774,8 @@ function FactorsList({ factors, loading, error }) {
           <div key={i} className="text-xs">
             <div className="flex justify-between items-baseline mb-0.5 gap-2">
               <span className="font-medium truncate" title={info.label}>
+
+```jsx
                 {info.label}
               </span>
               <span
@@ -5335,6 +5908,7 @@ function FloodMap() {
   const [selectedEvent, setSelectedEvent] = useState("overall");
   const [availableEvents, setAvailableEvents] = useState(["overall"]);
   const [simulationOverride, setSimulationOverride] = useState(null);
+  const [isExporting, setIsExporting] = useState(false);
 
   const [fsiMapMode, setFsiMapMode] = useState("none");
   const showRaster = rasterVisible || fsiMapMode === "susceptibility";
@@ -5833,6 +6407,56 @@ function FloodMap() {
   const isLoadingBarangays =
     mapMode === "barangay" && (!barangayData || fsiStatus !== null);
 
+  // ---- Excel report: barangays, facilities, evacuation centers + current selection ----
+  const handleExportReport = useCallback(async () => {
+    if (!barangayData) return;
+    setIsExporting(true);
+    try {
+      await exportMapReport({
+        barangayData,
+        facilities,
+        evacuationCenters,
+        selectedEvent,
+        selectedBarangay: mapMode === "barangay" ? selectedBarangay : null,
+        facilitiesInBarangay: facilitiesInSelectedBarangay,
+        barangayRasterStats: barangayQGISStats,
+        selectedPixel: mapMode === "pixel" ? selectedPixel : null,
+        pixelResult,
+        simulationOverride,
+        nearest:
+          mapMode === "marker" &&
+          selection.mode === "done" &&
+          selection.origin &&
+          selection.results?.length
+            ? {
+                results: selection.results,
+                origin: selection.origin,
+                originBarangay: selection.originBarangay,
+              }
+            : null,
+      });
+      toast.success("Excel report downloaded");
+    } catch (error) {
+      console.error(error);
+      toast.error("Report Failed", { description: error.message });
+    } finally {
+      setIsExporting(false);
+    }
+  }, [
+    barangayData,
+    facilities,
+    evacuationCenters,
+    selectedEvent,
+    mapMode,
+    selectedBarangay,
+    facilitiesInSelectedBarangay,
+    barangayQGISStats,
+    selectedPixel,
+    pixelResult,
+    simulationOverride,
+    selection,
+  ]);
+
   const sidebarOpenNow = isDesktop ? sidebarOpen : drawerOpen;
   const showPeek = !isDesktop && !drawerOpen;
 
@@ -5874,6 +6498,23 @@ function FloodMap() {
           )}
         </div>
       </div>
+
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        onClick={handleExportReport}
+        disabled={isExporting || !barangayData}
+        title="Download a printable Excel report of the map data"
+        className="w-full gap-2"
+      >
+        {isExporting ? (
+          <Loader2 className="h-4 w-4 animate-spin" />
+        ) : (
+          <FileSpreadsheet className="h-4 w-4 text-green-600" />
+        )}
+        Download Excel Report
+      </Button>
 
       <FacilityDetailsPanel
         selection={selection}
