@@ -80,6 +80,7 @@ import {
   Settings2,
   X,
   FileSpreadsheet,
+  FileText,
   Loader2,
 } from "lucide-react";
 
@@ -776,6 +777,423 @@ function kNearestByHaversine(origin, facilities, k = 15) {
     .map((r) => r.facility);
 }
 
+  // ---- Flood inventory helpers (for PDF) ----
+  const MONTH_ABBR = [
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "may",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "oct",
+    "nov",
+    "dec",
+  ];
+  const eventKeyOf = (e) =>
+    e.month && e.year ? `${MONTH_ABBR[e.month - 1]}_${e.year}` : "";
+  const eventDateLabel = (e) =>
+    e.month && e.year
+      ? new Date(e.year, e.month - 1, e.day || 1).toLocaleDateString(
+          "en-US",
+          e.day
+            ? { month: "long", day: "numeric", year: "numeric" }
+            : { month: "long", year: "numeric" },
+        )
+      : "N/A";
+  const cutoffOf = (e) => {
+    if (!e?.year || !e?.month) return null;
+    const d = e.day || new Date(e.year, e.month, 0).getDate();
+    return `${e.year}-${String(e.month).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  };
+  const fmtN = (v) =>
+    v == null || v === "" || Number.isNaN(Number(v))
+      ? "N/A"
+      : Number(v).toLocaleString();
+  const fmtPHP = (v) =>
+    v == null || v === "" || Number.isNaN(Number(v))
+      ? "N/A"
+      : `PHP ${Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  async function fetchFloodInventory(cutoff) {
+    const { data: events, error } = await supabase
+      .from("flood_events")
+      .select("*")
+      .order("year", { ascending: true })
+      .order("month", { ascending: true });
+    if (error) throw error;
+
+    const projects = [];
+    if (cutoff) {
+      for (let from = 0; ; ) {
+        const { data, error: e2 } = await supabase
+          .from("infrastructure_projects")
+          .select("id, project_name, category, completion_date")
+          .eq("infra_type", "flood_drainage")
+          .lte("completion_date", cutoff)
+          .order("completion_date", { ascending: false })
+          .order("id")
+          .range(from, from + 999);
+        if (e2) throw e2;
+        if (!data.length) break;
+        projects.push(...data);
+        from += data.length;
+      }
+    }
+    return { events: events || [], projects };
+  }
+
+async function exportMapReportPdf({
+  barangayData,
+  facilities = [],
+  evacuationCenters = [],
+  selectedEvent,
+  selectedBarangay,
+  facilitiesInBarangay = [],
+  nearest,
+}) {
+  const features = (barangayData?.features || []).filter((f) => f.geometry);
+  if (!features.length) throw new Error("Barangay data is not loaded yet.");
+
+  const { jsPDF } = await import("jspdf");
+  const { default: autoTable } = await import("jspdf-autotable");
+  const doc = new jsPDF({ unit: "pt", format: "a4" });
+  const eventName = eventDisplayName(selectedEvent);
+  const generated = new Date().toLocaleString();
+  const hexToRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+
+  const testers = features.map((f) => ({
+    name: f.properties?.adm4_name || "",
+    test: buildPolygonTester(f),
+  }));
+  const countIn = (rows, getLat, getLon) => {
+    const out = {};
+    rows.forEach((r) => {
+      const lat = Number(getLat(r));
+      const lon = Number(getLon(r));
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+      const hit = testers.find((t) => t.test(lon, lat));
+      if (hit) out[hit.name] = (out[hit.name] || 0) + 1;
+    });
+    return out;
+  };
+  const healthBy = countIn(
+    facilities,
+    (f) => f.lat,
+    (f) => f.lon,
+  );
+  const evacBy = countIn(
+    evacuationCenters,
+    (c) => c.latitude,
+    (c) => c.longitude,
+  );
+
+  const rows = features
+    .map((f) => {
+      const p = f.properties || {};
+      return {
+        name: p.adm4_name || "",
+        risk: p.fsi_risk || "Low Risk",
+        prob: typeof p.fsi_probability === "number" ? p.fsi_probability : null,
+        pop: typeof p.population === "number" ? p.population : null,
+      };
+    })
+    .sort(
+      (a, b) => (b.prob ?? -1) - (a.prob ?? -1) || a.name.localeCompare(b.name),
+    );
+  const totalPop = rows.reduce((n, r) => n + (r.pop || 0), 0);
+
+  const head = { fillColor: [15, 23, 42], textColor: 255 };
+  const base = { styles: { fontSize: 8, cellPadding: 3 }, headStyles: head };
+  const heading = (text, y) => {
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(11);
+    doc.text(text, 40, y);
+  };
+
+  // Title
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(16);
+  doc.text("Flood Susceptibility Map Report", 40, 48);
+  doc.setFont("helvetica", "italic");
+  doc.setFontSize(9);
+  doc.text(`Zamboanga City · ${eventName} · Generated ${generated}`, 40, 64);
+
+  // Risk summary
+  autoTable(doc, {
+    ...base,
+    startY: 80,
+    head: [["Risk Level", "Barangays", "Population", "% of Population"]],
+    body: [
+      ...RISK_ORDER.map((risk) => {
+        const g = rows.filter((r) => r.risk === risk);
+        const pop = g.reduce((n, r) => n + (r.pop || 0), 0);
+        return [
+          risk,
+          g.length,
+          pop.toLocaleString(),
+          totalPop ? `${((pop / totalPop) * 100).toFixed(1)}%` : "N/A",
+        ];
+      }),
+      ["TOTAL", rows.length, totalPop.toLocaleString(), "100%"],
+    ],
+    didParseCell: (d) => {
+      if (
+        d.section === "body" &&
+        d.column.index === 0 &&
+        RISK_LEVELS[d.cell.raw]
+      )
+        d.cell.styles.fillColor = hexToRgb(RISK_LEVELS[d.cell.raw]);
+      if (d.section === "body" && d.row.index === RISK_ORDER.length)
+        d.cell.styles.fontStyle = "bold";
+    },
+  });
+
+  // Barangay table
+  heading(
+    "Barangays (ranked by flood probability)",
+    doc.lastAutoTable.finalY + 24,
+  );
+  autoTable(doc, {
+    ...base,
+    startY: doc.lastAutoTable.finalY + 30,
+    head: [
+      [
+        "Rank",
+        "Barangay",
+        "Population",
+        "FSI Risk",
+        "Prob. (%)",
+        "Health",
+        "Evac.",
+      ],
+    ],
+    body: rows.map((r, i) => [
+      i + 1,
+      r.name,
+      r.pop != null ? r.pop.toLocaleString() : "N/A",
+      r.risk,
+      r.prob != null ? (r.prob * 100).toFixed(1) : "N/A",
+      healthBy[r.name] || 0,
+      evacBy[r.name] || 0,
+    ]),
+    didParseCell: (d) => {
+      if (
+        d.section === "body" &&
+        d.column.index === 3 &&
+        RISK_LEVELS[d.cell.raw]
+      )
+        d.cell.styles.fillColor = hexToRgb(RISK_LEVELS[d.cell.raw]);
+    },
+  });
+
+  // Evacuation centers
+  if (evacuationCenters.length) {
+    doc.addPage();
+    heading("Evacuation Centers", 48);
+    autoTable(doc, {
+      ...base,
+      startY: 56,
+      head: [
+        ["No.", "Name", "District", "Location", "Floor Area (sqm)", "Remarks"],
+      ],
+      body: [...evacuationCenters]
+        .sort((a, b) => Number(a.center_no) - Number(b.center_no))
+        .map((c) => [
+          c.center_no ?? "",
+          c.name,
+          c.district || "N/A",
+          c.location || "N/A",
+          c.floor_area_sqm ?? "N/A",
+          c.remarks || "",
+        ]),
+    });
+  }
+
+  // Selected barangay
+  if (selectedBarangay) {
+    doc.addPage();
+    heading(`Barangay ${selectedBarangay.name}`, 48);
+    autoTable(doc, {
+      ...base,
+      startY: 56,
+      head: [["Field", "Value"]],
+      body: [
+        ["Flood Susceptibility", selectedBarangay.risk || "N/A"],
+        [
+          "Probability",
+          typeof selectedBarangay.probability === "number"
+            ? `${(selectedBarangay.probability * 100).toFixed(1)}%`
+            : "N/A",
+        ],
+        [
+          "Population",
+          selectedBarangay.population != null
+            ? selectedBarangay.population.toLocaleString()
+            : "N/A",
+        ],
+        ["Assessment", FSI_MESSAGES[selectedBarangay.risk] || "N/A"],
+      ],
+      columnStyles: { 0: { fontStyle: "bold", cellWidth: 120 } },
+    });
+    autoTable(doc, {
+      ...base,
+      startY: doc.lastAutoTable.finalY + 16,
+      head: [["Facility", "Type", "Address / Location"]],
+      body: facilitiesInBarangay.length
+        ? facilitiesInBarangay.map((f) => [
+            f.name,
+            f._evac ? EVACUATION_CENTER_TYPE : f.type || "N/A",
+            f._evac?.location || f.addr_street || "N/A",
+          ])
+        : [["No matching facilities in this barangay.", "", ""]],
+    });
+  }
+
+  // Nearest facilities
+  if (nearest?.results?.length) {
+    const y = (doc.lastAutoTable?.finalY || 40) + 28;
+    heading(
+      `Nearest Facilities from ${nearest.origin.lat.toFixed(5)}, ${nearest.origin.lng.toFixed(5)}`,
+      y,
+    );
+    autoTable(doc, {
+      ...base,
+      startY: y + 6,
+      head: [["Rank", "Facility", "Type", "Distance (km)", "Time (min)"]],
+      body: nearest.results.map((r, i) => [
+        i + 1,
+        r.facility.name,
+        r.facility._evac ? EVACUATION_CENTER_TYPE : r.facility.type || "N/A",
+        (r.distanceMeters / 1000).toFixed(2),
+        Math.round(r.durationSeconds / 60),
+      ]),
+    });
+  }
+
+  // Flood inventory (events + drainage projects)
+  try {
+    const { events } = await fetchFloodInventory(null);
+    const focus =
+      selectedEvent && selectedEvent !== "overall"
+        ? events.find((e) => eventKeyOf(e) === selectedEvent)
+        : null;
+
+    // Overall: no date limit (today). Specific event: up to that event's date.
+    const today = new Date().toISOString().slice(0, 10);
+    const { projects } = await fetchFloodInventory(cutoffOf(focus) || today);
+    
+    console.log("drainage projects:", projects.length, "cutoff:", cutoffOf(focus) || today);
+
+    if (events.length) {
+      doc.addPage("a4", "landscape");
+      heading("Flood Inventory - Events Summary", 48);
+      autoTable(doc, {
+        ...base,
+        startY: 56,
+        styles: { fontSize: 7, cellPadding: 3 },
+        head: [
+          [
+            "Event",
+            "Date",
+            "Brgys",
+            "Families",
+            "Individuals",
+            "Casualties",
+            "Infra. Dmg",
+            "Total Cost",
+            "Livestock",
+            "Agricultural",
+            "Power Supply",
+          ],
+        ],
+        body: events.map((e) => [
+          e.event_name,
+          eventDateLabel(e),
+          fmtN(e.affected_barangays),
+          fmtN(e.affected_families),
+          fmtN(e.affected_individuals),
+          fmtN(e.casualties),
+          fmtN(e.infrastructure_damages),
+          fmtPHP(e.total_cost_damaged),
+          fmtPHP(e.livestock_damages),
+          fmtPHP(e.agricultural_damages),
+          fmtPHP(e.power_supply_damages),
+        ]),
+      });
+    }
+
+    if (focus) {
+      doc.addPage("a4", "portrait");
+      heading(`Flood Event Details - ${focus.event_name}`, 48);
+      autoTable(doc, {
+        ...base,
+        startY: 56,
+        head: [["Field", "Value"]],
+        body: [
+          ["Date", eventDateLabel(focus)],
+          ["Rainfall Details", focus.rainfall_details || "N/A"],
+          ["Affected Barangays", fmtN(focus.affected_barangays)],
+          ["Affected Families", fmtN(focus.affected_families)],
+          ["Affected Individuals", fmtN(focus.affected_individuals)],
+          ["Casualties", fmtN(focus.casualties)],
+          ["Infrastructure Damages", fmtN(focus.infrastructure_damages)],
+          ["Total Cost Damaged", fmtPHP(focus.total_cost_damaged)],
+          ["House Damages", focus.house_damages_details || "N/A"],
+          ["Livestock & Poultry", fmtPHP(focus.livestock_damages)],
+          ["Agricultural Damages", fmtPHP(focus.agricultural_damages)],
+          ["Power Supply Damages", fmtPHP(focus.power_supply_damages)],
+        ],
+        columnStyles: { 0: { fontStyle: "bold", cellWidth: 140 } },
+      });
+    }
+
+    doc.addPage("a4", "portrait");
+    heading(`Completed Flood Drainage Projects (${projects.length})`, 48);
+    doc.setFont("helvetica", "italic");
+    doc.setFontSize(9);
+    doc.text(
+      focus ? `As of ${eventDateLabel(focus)}` : `As of ${new Date().toLocaleDateString()}`,
+      40,
+      62,
+    );
+    autoTable(doc, {
+      ...base,
+      startY: 70,
+      head: [["No.", "Project Name", "Category", "Completion Date"]],
+      body: projects.length
+        ? projects.map((p, i) => [
+            i + 1,
+            p.project_name,
+            p.category || "N/A",
+            p.completion_date,
+          ])
+        : [["", "No completed projects found.", "", ""]],
+    });
+  } catch (err) {
+    console.warn("Flood inventory skipped in PDF:", err.message);
+  }
+
+  // Footer on every page
+  const pages = doc.getNumberOfPages();
+  for (let i = 1; i <= pages; i++) {
+    doc.setPage(i);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
+    const h = doc.internal.pageSize.getHeight();
+    const w = doc.internal.pageSize.getWidth();
+    doc.text("ABENIDA", 40, h - 20);
+    doc.text(`Page ${i} of ${pages}`, w - 40, h - 20, { align: "right" });
+  }
+
+
+  doc.save(
+    `flood_map_report_${(selectedEvent || "overall").replace(/[^a-z0-9_-]/gi, "_")}.pdf`,
+  );
+}
+
 async function fetchRoadDistances(origin, facilities) {
   if (facilities.length === 0) return [];
   const coordsParam = [origin, ...facilities.map((f) => [f.lat, f.lon])]
@@ -1235,535 +1653,349 @@ function addKeyValueRow(sheet, label, value, numFmt) {
   return row;
 }
 
-async function exportMapReport({
-  barangayData,
-  facilities = [],
-  evacuationCenters = [],
-  selectedEvent,
-  selectedBarangay,
-  facilitiesInBarangay = [],
-  barangayRasterStats,
-  selectedPixel,
-  pixelResult,
-  simulationOverride,
-  nearest,
-}) {
-  const features = (barangayData?.features || []).filter((f) => f.geometry);
-  if (features.length === 0) throw new Error("Barangay data is not loaded yet.");
+// async function exportMapReportPdf({
+//   barangayData,
+//   facilities = [],
+//   evacuationCenters = [],
+//   selectedEvent,
+//   selectedBarangay,
+//   facilitiesInBarangay = [],
+//   nearest,
+// }) {
+//   const features = (barangayData?.features || []).filter((f) => f.geometry);
+//   if (!features.length) throw new Error("Barangay data is not loaded yet.");
 
-  const workbook = await newWorkbook();
-  const generated = new Date().toLocaleString();
-  const eventName = eventDisplayName(selectedEvent);
+//   const { jsPDF } = await import("jspdf");
+//   const { default: autoTable } = await import("jspdf-autotable");
+//   const doc = new jsPDF({ unit: "pt", format: "a4" });
+//   const eventName = eventDisplayName(selectedEvent);
+//   const generated = new Date().toLocaleString();
+//   const hexToRgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
 
-  // ---- Locate every point in a barangay (bbox-prefiltered) ----
-  const testers = features.map((f) => ({
-    name: f.properties?.adm4_name || "",
-    test: buildPolygonTester(f),
-  }));
-  const locate = (lat, lon) => {
-    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return "Unknown";
-    const hit = testers.find((t) => t.test(lon, lat));
-    return hit ? hit.name : "Outside barangays";
-  };
+//   const testers = features.map((f) => ({
+//     name: f.properties?.adm4_name || "",
+//     test: buildPolygonTester(f),
+//   }));
+//   const countIn = (rows, getLat, getLon) => {
+//     const out = {};
+//     rows.forEach((r) => {
+//       const lat = Number(getLat(r));
+//       const lon = Number(getLon(r));
+//       if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+//       const hit = testers.find((t) => t.test(lon, lat));
+//       if (hit) out[hit.name] = (out[hit.name] || 0) + 1;
+//     });
+//     return out;
+//   };
+//   const healthBy = countIn(
+//     facilities,
+//     (f) => f.lat,
+//     (f) => f.lon,
+//   );
+//   const evacBy = countIn(
+//     evacuationCenters,
+//     (c) => c.latitude,
+//     (c) => c.longitude,
+//   );
 
-  const healthRows = (facilities || []).map((f) => ({
-    ...f,
-    barangay: locate(Number(f.lat), Number(f.lon)),
-  }));
-  const evacRows = (evacuationCenters || []).map((c) => {
-    const lat = c.latitude == null ? NaN : Number(c.latitude);
-    const lon = c.longitude == null ? NaN : Number(c.longitude);
-    return { ...c, lat, lon, barangay: locate(lat, lon) };
-  });
+//   const rows = features
+//     .map((f) => {
+//       const p = f.properties || {};
+//       return {
+//         name: p.adm4_name || "",
+//         risk: p.fsi_risk || "Low Risk",
+//         prob: typeof p.fsi_probability === "number" ? p.fsi_probability : null,
+//         pop: typeof p.population === "number" ? p.population : null,
+//       };
+//     })
+//     .sort(
+//       (a, b) => (b.prob ?? -1) - (a.prob ?? -1) || a.name.localeCompare(b.name),
+//     );
+//   const totalPop = rows.reduce((n, r) => n + (r.pop || 0), 0);
 
-  const healthByBrgy = {};
-  healthRows.forEach((f) => {
-    healthByBrgy[f.barangay] = (healthByBrgy[f.barangay] || 0) + 1;
-  });
-  const evacByBrgy = {};
-  evacRows.forEach((c) => {
-    evacByBrgy[c.barangay] = (evacByBrgy[c.barangay] || 0) + 1;
-  });
+//   const head = { fillColor: [15, 23, 42], textColor: 255 };
+//   const base = { styles: { fontSize: 8, cellPadding: 3 }, headStyles: head };
+//   const heading = (text, y) => {
+//     doc.setFont("helvetica", "bold");
+//     doc.setFontSize(11);
+//     doc.text(text, 40, y);
+//   };
 
-  const brgyRows = features.map((f) => {
-    const p = f.properties || {};
-    const name = p.adm4_name || "";
-    return {
-      name,
-      risk: p.fsi_risk || "Low Risk",
-      probability:
-        typeof p.fsi_probability === "number" ? p.fsi_probability : null,
-      population: typeof p.population === "number" ? p.population : null,
-      health: healthByBrgy[name] || 0,
-      evac: evacByBrgy[name] || 0,
-    };
-  });
+//   // Title
+//   doc.setFont("helvetica", "bold");
+//   doc.setFontSize(16);
+//   doc.text("Flood Susceptibility Map Report", 40, 48);
+//   doc.setFont("helvetica", "italic");
+//   doc.setFontSize(9);
+//   doc.text(`Zamboanga City · ${eventName} · Generated ${generated}`, 40, 64);
 
-  // =========================================================
-  // Sheet 1: Summary
-  // =========================================================
-  const summary = createSheet(
-    workbook,
-    "Summary",
-    [34, 22, 18, 18],
-    "portrait",
-  );
-  addTitle(
-    summary,
-    "Flood Susceptibility Map Report",
-    `Zamboanga City · ${eventName} · Generated ${generated}`,
-  );
-  addKeyValueRow(summary, "Event", eventName);
-  addKeyValueRow(summary, "Model", DEFAULT_FSI_MODEL);
-  addKeyValueRow(summary, "Total Barangays", brgyRows.length, COUNT_FORMAT);
-  addKeyValueRow(
-    summary,
-    "Total Population",
-    brgyRows.reduce((n, b) => n + (b.population || 0), 0),
-    COUNT_FORMAT,
-  );
-  addKeyValueRow(
-    summary,
-    "Health Facilities",
-    healthRows.length,
-    COUNT_FORMAT,
-  );
-  addKeyValueRow(
-    summary,
-    "Evacuation Centers",
-    evacRows.length,
-    COUNT_FORMAT,
-  );
-  summary.addRow([]);
+//   // Risk summary
+//   autoTable(doc, {
+//     ...base,
+//     startY: 80,
+//     head: [["Risk Level", "Barangays", "Population", "% of Population"]],
+//     body: [
+//       ...RISK_ORDER.map((risk) => {
+//         const g = rows.filter((r) => r.risk === risk);
+//         const pop = g.reduce((n, r) => n + (r.pop || 0), 0);
+//         return [
+//           risk,
+//           g.length,
+//           pop.toLocaleString(),
+//           totalPop ? `${((pop / totalPop) * 100).toFixed(1)}%` : "N/A",
+//         ];
+//       }),
+//       ["TOTAL", rows.length, totalPop.toLocaleString(), "100%"],
+//     ],
+//     didParseCell: (d) => {
+//       if (
+//         d.section === "body" &&
+//         d.column.index === 0 &&
+//         RISK_LEVELS[d.cell.raw]
+//       )
+//         d.cell.styles.fillColor = hexToRgb(RISK_LEVELS[d.cell.raw]);
+//       if (d.section === "body" && d.row.index === RISK_ORDER.length)
+//         d.cell.styles.fontStyle = "bold";
+//     },
+//   });
 
-  addHeaderRow(summary, [
-    "Risk Level",
-    "Barangays",
-    "Population",
-    "% of Population",
-  ]);
-  const riskFirst = summary.rowCount + 1;
-  const totalPop = brgyRows.reduce((n, b) => n + (b.population || 0), 0);
-  RISK_ORDER.forEach((risk) => {
-    const group = brgyRows.filter((b) => b.risk === risk);
-    const pop = group.reduce((n, b) => n + (b.population || 0), 0);
-    const row = summary.addRow([
-      risk,
-      group.length,
-      pop,
-      totalPop > 0 ? pop / totalPop : 0,
-    ]);
-    styleRow(row);
-    row.getCell(2).numFmt = COUNT_FORMAT;
-    row.getCell(3).numFmt = COUNT_FORMAT;
-    row.getCell(4).numFmt = PERCENT_FORMAT;
-  });
-  const riskLast = summary.rowCount;
-  const totalRow = summary.addRow(["TOTAL"]);
-  totalRow.getCell(2).value = {
-    formula: `SUM(B${riskFirst}:B${riskLast})`,
-    result: brgyRows.length,
-  };
-  totalRow.getCell(3).value = {
-    formula: `SUM(C${riskFirst}:C${riskLast})`,
-    result: totalPop,
-  };
-  totalRow.getCell(4).value = {
-    formula: `SUM(D${riskFirst}:D${riskLast})`,
-    result: totalPop > 0 ? 1 : 0,
-  };
-  totalRow.getCell(2).numFmt = COUNT_FORMAT;
-  totalRow.getCell(3).numFmt = COUNT_FORMAT;
-  totalRow.getCell(4).numFmt = PERCENT_FORMAT;
-  styleRow(totalRow, { bold: true });
+//   // Barangay table
+//   heading(
+//     "Barangays (ranked by flood probability)",
+//     doc.lastAutoTable.finalY + 24,
+//   );
+//   autoTable(doc, {
+//     ...base,
+//     startY: doc.lastAutoTable.finalY + 30,
+//     head: [
+//       [
+//         "Rank",
+//         "Barangay",
+//         "Population",
+//         "FSI Risk",
+//         "Prob. (%)",
+//         "Health",
+//         "Evac.",
+//       ],
+//     ],
+//     body: rows.map((r, i) => [
+//       i + 1,
+//       r.name,
+//       r.pop != null ? r.pop.toLocaleString() : "N/A",
+//       r.risk,
+//       r.prob != null ? (r.prob * 100).toFixed(1) : "N/A",
+//       healthBy[r.name] || 0,
+//       evacBy[r.name] || 0,
+//     ]),
+//     didParseCell: (d) => {
+//       if (
+//         d.section === "body" &&
+//         d.column.index === 3 &&
+//         RISK_LEVELS[d.cell.raw]
+//       )
+//         d.cell.styles.fillColor = hexToRgb(RISK_LEVELS[d.cell.raw]);
+//     },
+//   });
 
-  summary.addRow([]);
-  summary.addRow([`Generated: ${generated}`]);
-  summary.addRow([]);
-  summary.addRow(["Prepared by:", "Noted by:"]);
-  summary.addRow([]);
-  summary.addRow(["_________________________", "_________________________"]);
+//   // Evacuation centers
+//   if (evacuationCenters.length) {
+//     doc.addPage();
+//     heading("Evacuation Centers", 48);
+//     autoTable(doc, {
+//       ...base,
+//       startY: 56,
+//       head: [
+//         ["No.", "Name", "District", "Location", "Floor Area (sqm)", "Remarks"],
+//       ],
+//       body: [...evacuationCenters]
+//         .sort((a, b) => Number(a.center_no) - Number(b.center_no))
+//         .map((c) => [
+//           c.center_no ?? "",
+//           c.name,
+//           c.district || "N/A",
+//           c.location || "N/A",
+//           c.floor_area_sqm ?? "N/A",
+//           c.remarks || "",
+//         ]),
+//     });
+//   }
 
-  // =========================================================
-  // Sheet 2: Barangays (ranked by probability)
-  // =========================================================
-  const sortedBrgys = [...brgyRows].sort((a, b) => {
-    const pa = a.probability ?? -1;
-    const pb = b.probability ?? -1;
-    if (pb !== pa) return pb - pa;
-    return a.name.localeCompare(b.name);
-  });
-  const brgySheet = createSheet(
-    workbook,
-    "Barangays",
-    [8, 32, 16, 18, 16, 18, 18],
-    "landscape",
-  );
-  addTitle(
-    brgySheet,
-    "Barangay Flood Susceptibility",
-    `${eventName} · Ranked by flood probability · Generated ${generated}`,
-  );
-  const brgyHeader = addHeaderRow(brgySheet, [
-    "Rank",
-    "Barangay",
-    "Population",
-    "FSI Risk",
-    "Probability (%)",
-    "Health Facilities",
-    "Evacuation Centers",
-  ]);
-  if (brgyHeader?.number)
-    brgySheet.pageSetup.printTitlesRow = `${brgyHeader.number}:${brgyHeader.number}`;
-  const brgyFirst = brgySheet.rowCount + 1;
-  sortedBrgys.forEach((b, i) => {
-    const row = brgySheet.addRow([
-      i + 1,
-      b.name,
-      b.population ?? "N/A",
-      b.risk,
-      b.probability != null ? b.probability * 100 : "N/A",
-      b.health,
-      b.evac,
-    ]);
-    styleRow(row);
-    if (b.population != null) row.getCell(3).numFmt = COUNT_FORMAT;
-    if (b.probability != null) row.getCell(5).numFmt = DECIMAL_FORMAT;
-    row.getCell(6).numFmt = COUNT_FORMAT;
-    row.getCell(7).numFmt = COUNT_FORMAT;
-  });
-  const brgyLast = brgySheet.rowCount;
-  const brgyTotal = brgySheet.addRow(["", "TOTAL"]);
-  [
-    [3, totalPop],
-    [6, healthRows.length],
-    [7, evacRows.length],
-  ].forEach(([col, result]) => {
-    const letter = brgySheet.getColumn(col).letter;
-    brgyTotal.getCell(col).value = {
-      formula: `SUM(${letter}${brgyFirst}:${letter}${brgyLast})`,
-      result,
-    };
-    brgyTotal.getCell(col).numFmt = COUNT_FORMAT;
-  });
-  styleRow(brgyTotal, { bold: true });
+//   // Selected barangay
+//   if (selectedBarangay) {
+//     doc.addPage();
+//     heading(`Barangay ${selectedBarangay.name}`, 48);
+//     autoTable(doc, {
+//       ...base,
+//       startY: 56,
+//       head: [["Field", "Value"]],
+//       body: [
+//         ["Flood Susceptibility", selectedBarangay.risk || "N/A"],
+//         [
+//           "Probability",
+//           typeof selectedBarangay.probability === "number"
+//             ? `${(selectedBarangay.probability * 100).toFixed(1)}%`
+//             : "N/A",
+//         ],
+//         [
+//           "Population",
+//           selectedBarangay.population != null
+//             ? selectedBarangay.population.toLocaleString()
+//             : "N/A",
+//         ],
+//         ["Assessment", FSI_MESSAGES[selectedBarangay.risk] || "N/A"],
+//       ],
+//       columnStyles: { 0: { fontStyle: "bold", cellWidth: 120 } },
+//     });
+//     autoTable(doc, {
+//       ...base,
+//       startY: doc.lastAutoTable.finalY + 16,
+//       head: [["Facility", "Type", "Address / Location"]],
+//       body: facilitiesInBarangay.length
+//         ? facilitiesInBarangay.map((f) => [
+//             f.name,
+//             f._evac ? EVACUATION_CENTER_TYPE : f.type || "N/A",
+//             f._evac?.location || f.addr_street || "N/A",
+//           ])
+//         : [["No matching facilities in this barangay.", "", ""]],
+//     });
+//   }
 
-  // =========================================================
-  // Sheet 3: Health Facilities
-  // =========================================================
-  const facSheet = createSheet(
-    workbook,
-    "Health Facilities",
-    [6, 38, 18, 26, 36, 18, 32, 12, 12],
-    "landscape",
-  );
-  addTitle(
-    facSheet,
-    "Health Facilities",
-    `Zamboanga City · Generated ${generated}`,
-  );
-  const facHeader = addHeaderRow(facSheet, [
-    "No.",
-    "Name",
-    "Type",
-    "Barangay",
-    "Street / Address",
-    "Phone",
-    "Website",
-    "Latitude",
-    "Longitude",
-  ]);
-  if (facHeader?.number)
-    facSheet.pageSetup.printTitlesRow = `${facHeader.number}:${facHeader.number}`;
-  if (healthRows.length === 0) {
-    styleRow(facSheet.addRow(["", "No health facilities loaded."]));
-  } else {
-    [...healthRows]
-      .sort(
-        (a, b) =>
-          (a.type || "").localeCompare(b.type || "") ||
-          (a.name || "").localeCompare(b.name || ""),
-      )
-      .forEach((f, i) => {
-        const row = facSheet.addRow([
-          i + 1,
-          f.name,
-          f.type || "N/A",
-          f.barangay,
-          [f.addr_street, f.addr_city].filter(Boolean).join(", ") || "N/A",
-          f.phone || "N/A",
-          f.website || "N/A",
-          Number.isFinite(Number(f.lat)) ? Number(f.lat) : "N/A",
-          Number.isFinite(Number(f.lon)) ? Number(f.lon) : "N/A",
-        ]);
-        styleRow(row);
-        row.getCell(8).numFmt = COORD_FORMAT;
-        row.getCell(9).numFmt = COORD_FORMAT;
-      });
-  }
+//   // Nearest facilities
+//   if (nearest?.results?.length) {
+//     const y = (doc.lastAutoTable?.finalY || 40) + 28;
+//     heading(
+//       `Nearest Facilities from ${nearest.origin.lat.toFixed(5)}, ${nearest.origin.lng.toFixed(5)}`,
+//       y,
+//     );
+//     autoTable(doc, {
+//       ...base,
+//       startY: y + 6,
+//       head: [["Rank", "Facility", "Type", "Distance (km)", "Time (min)"]],
+//       body: nearest.results.map((r, i) => [
+//         i + 1,
+//         r.facility.name,
+//         r.facility._evac ? EVACUATION_CENTER_TYPE : r.facility.type || "N/A",
+//         (r.distanceMeters / 1000).toFixed(2),
+//         Math.round(r.durationSeconds / 60),
+//       ]),
+//     });
+//   }
 
-  // =========================================================
-  // Sheet 4: Evacuation Centers
-  // =========================================================
-  const evacSheet = createSheet(
-    workbook,
-    "Evacuation Centers",
-    [6, 10, 36, 16, 26, 32, 26, 14, 30, 12, 12],
-    "landscape",
-  );
-  addTitle(
-    evacSheet,
-    "Evacuation Centers",
-    `Zamboanga City · Generated ${generated}`,
-  );
-  const evacHeader = addHeaderRow(evacSheet, [
-    "No.",
-    "Center No.",
-    "Name",
-    "District",
-    "Barangay (by location)",
-    "Location",
-    "Proximity",
-    "Floor Area (sqm)",
-    "Remarks",
-    "Latitude",
-    "Longitude",
-  ]);
-  if (evacHeader?.number)
-    evacSheet.pageSetup.printTitlesRow = `${evacHeader.number}:${evacHeader.number}`;
-  if (evacRows.length === 0) {
-    styleRow(evacSheet.addRow(["", "", "No evacuation centers loaded."]));
-  } else {
-    const evacFirst = evacSheet.rowCount + 1;
-    [...evacRows]
-      .sort((a, b) => Number(a.center_no) - Number(b.center_no))
-      .forEach((c, i) => {
-        const row = evacSheet.addRow([
-          i + 1,
-          c.center_no ?? "N/A",
-          c.name,
-          c.district || "N/A",
-          c.barangay,
-          c.location || "N/A",
-          c.proximity || "N/A",
-          c.floor_area_sqm != null ? Number(c.floor_area_sqm) : "N/A",
-          c.remarks || "",
-          Number.isFinite(c.lat) ? c.lat : "N/A",
-          Number.isFinite(c.lon) ? c.lon : "N/A",
-        ]);
-        styleRow(row);
-        if (c.floor_area_sqm != null) row.getCell(8).numFmt = DECIMAL_FORMAT;
-        row.getCell(10).numFmt = COORD_FORMAT;
-        row.getCell(11).numFmt = COORD_FORMAT;
-      });
-    const evacLast = evacSheet.rowCount;
-    const evacTotal = evacSheet.addRow(["", "", "TOTAL CENTERS"]);
-    evacTotal.getCell(4).value = {
-      formula: `COUNTA(C${evacFirst}:C${evacLast})`,
-      result: evacRows.length,
-    };
-    evacTotal.getCell(4).numFmt = COUNT_FORMAT;
-    evacTotal.getCell(4).alignment = { horizontal: "left" };
-    styleRow(evacTotal, { bold: true });
-  }
+//   // Flood inventory (events + drainage projects)
+//   try {
+//     const { events } = await fetchFloodInventory(null);
+//     const focus =
+//       selectedEvent && selectedEvent !== "overall"
+//         ? events.find((e) => eventKeyOf(e) === selectedEvent)
+//         : null;
+//     const latest = events.length ? cutoffOf(events[events.length - 1]) : null;
+//     const { projects } = await fetchFloodInventory(cutoffOf(focus) || latest);
 
-  // =========================================================
-  // Sheet 5: Selected Barangay (only when one is selected)
-  // =========================================================
-  if (selectedBarangay) {
-    const sel = createSheet(
-      workbook,
-      "Selected Barangay",
-      [34, 30, 24, 40, 20],
-      "portrait",
-    );
-    addTitle(
-      sel,
-      `Barangay ${selectedBarangay.name}`,
-      `${eventName} · Generated ${generated}`,
-    );
-    addKeyValueRow(sel, "Barangay", selectedBarangay.name);
-    addKeyValueRow(
-      sel,
-      "Flood Susceptibility",
-      selectedBarangay.risk || "N/A",
-    );
-    addKeyValueRow(
-      sel,
-      "Probability (%)",
-      typeof selectedBarangay.probability === "number"
-        ? selectedBarangay.probability * 100
-        : "N/A",
-      DECIMAL_FORMAT,
-    );
-    addKeyValueRow(
-      sel,
-      "Population",
-      selectedBarangay.population != null ? selectedBarangay.population : "N/A",
-      COUNT_FORMAT,
-    );
-    addKeyValueRow(
-      sel,
-      "Assessment",
-      FSI_MESSAGES[selectedBarangay.risk] ||
-        "Flood susceptibility data unavailable for this area.",
-    );
-    if (barangayRasterStats) {
-      addKeyValueRow(
-        sel,
-        `${barangayRasterStats.layerName} (Min)${barangayRasterStats.unit ? ` [${barangayRasterStats.unit.trim()}]` : ""}`,
-        barangayRasterStats.min,
-        DECIMAL_FORMAT,
-      );
-      addKeyValueRow(
-        sel,
-        `${barangayRasterStats.layerName} (Max)${barangayRasterStats.unit ? ` [${barangayRasterStats.unit.trim()}]` : ""}`,
-        barangayRasterStats.max,
-        DECIMAL_FORMAT,
-      );
-    }
-    sel.addRow([]);
-    const selTitle = sel.addRow([
-      `Facilities in ${selectedBarangay.name} (${facilitiesInBarangay.length})`,
-    ]);
-    selTitle.getCell(1).font = { bold: true };
-    addHeaderRow(sel, [
-      "Name",
-      "Type",
-      "District",
-      "Address / Location",
-      "Phone",
-    ]);
-    if (facilitiesInBarangay.length === 0) {
-      styleRow(
-        sel.addRow(["No matching facilities found in this barangay.", "", "", "", ""]),
-      );
-    } else {
-      facilitiesInBarangay.forEach((f) => {
-        const isEvac =
-          Boolean(f._evac) || f.type === EVACUATION_CENTER_TYPE;
-        styleRow(
-          sel.addRow([
-            f.name,
-            isEvac ? EVACUATION_CENTER_TYPE : f.type || "N/A",
-            isEvac ? f._evac?.district || "N/A" : f.addr_city || "N/A",
-            isEvac
-              ? f._evac?.location || "N/A"
-              : f.addr_street || "N/A",
-            isEvac ? "N/A" : f.phone || "N/A",
-          ]),
-        );
-      });
-    }
-  }
+//     if (events.length) {
+//       doc.addPage("a4", "landscape");
+//       heading("Flood Inventory - Events Summary", 48);
+//       autoTable(doc, {
+//         ...base,
+//         startY: 56,
+//         styles: { fontSize: 7, cellPadding: 3 },
+//         head: [
+//           [
+//             "Event",
+//             "Date",
+//             "Brgys",
+//             "Families",
+//             "Individuals",
+//             "Casualties",
+//             "Infra. Dmg",
+//             "Total Cost",
+//             "Livestock",
+//             "Agricultural",
+//             "Power Supply",
+//           ],
+//         ],
+//         body: events.map((e) => [
+//           e.event_name,
+//           eventDateLabel(e),
+//           fmtN(e.affected_barangays),
+//           fmtN(e.affected_families),
+//           fmtN(e.affected_individuals),
+//           fmtN(e.casualties),
+//           fmtN(e.infrastructure_damages),
+//           fmtPHP(e.total_cost_damaged),
+//           fmtPHP(e.livestock_damages),
+//           fmtPHP(e.agricultural_damages),
+//           fmtPHP(e.power_supply_damages),
+//         ]),
+//       });
+//     }
 
-  // =========================================================
-  // Sheet 6: Selected Pixel (only when one is selected)
-  // =========================================================
-  if (selectedPixel) {
-    const pix = createSheet(workbook, "Selected Pixel", [34, 30], "portrait");
-    addTitle(
-      pix,
-      "Pixel Prediction",
-      `${eventName} · Generated ${generated}`,
-    );
-    addKeyValueRow(pix, "Latitude", selectedPixel.lat, COORD_FORMAT);
-    addKeyValueRow(pix, "Longitude", selectedPixel.lng, COORD_FORMAT);
-    addKeyValueRow(pix, "Barangay", locate(selectedPixel.lat, selectedPixel.lng));
-    const base = pixelResult?.base;
-    const sim = pixelResult?.sim;
-    addKeyValueRow(
-      pix,
-      "Baseline Probability (%)",
-      typeof base?.probability === "number" ? base.probability * 100 : "N/A",
-      DECIMAL_FORMAT,
-    );
-    addKeyValueRow(pix, "Baseline Risk", base?.risk_class || "N/A");
-    if (simulationOverride && sim) {
-      addKeyValueRow(
-        pix,
-        "Simulated Probability (%)",
-        typeof sim.probability === "number" ? sim.probability * 100 : "N/A",
-        DECIMAL_FORMAT,
-      );
-      addKeyValueRow(pix, "Simulated Risk", sim.risk_class || "N/A");
-      if (
-        typeof base?.probability === "number" &&
-        typeof sim.probability === "number"
-      )
-        addKeyValueRow(
-          pix,
-          "Change (percentage points)",
-          (sim.probability - base.probability) * 100,
-          DECIMAL_FORMAT,
-        );
-      pix.addRow([]);
-      addHeaderRow(pix, ["Simulated Adjustment", "Value"]);
-      Object.entries(simulationOverride).forEach(([k, v]) => {
-        const row = pix.addRow([getFactorInfo(k).label, v]);
-        styleRow(row);
-        row.getCell(2).numFmt = DECIMAL_FORMAT;
-        row.getCell(2).alignment = { horizontal: "left" };
-      });
-    }
-  }
+//     if (focus) {
+//       doc.addPage("a4", "portrait");
+//       heading(`Flood Event Details - ${focus.event_name}`, 48);
+//       autoTable(doc, {
+//         ...base,
+//         startY: 56,
+//         head: [["Field", "Value"]],
+//         body: [
+//           ["Date", eventDateLabel(focus)],
+//           ["Rainfall Details", focus.rainfall_details || "N/A"],
+//           ["Affected Barangays", fmtN(focus.affected_barangays)],
+//           ["Affected Families", fmtN(focus.affected_families)],
+//           ["Affected Individuals", fmtN(focus.affected_individuals)],
+//           ["Casualties", fmtN(focus.casualties)],
+//           ["Infrastructure Damages", fmtN(focus.infrastructure_damages)],
+//           ["Total Cost Damaged", fmtPHP(focus.total_cost_damaged)],
+//           ["House Damages", focus.house_damages_details || "N/A"],
+//           ["Livestock & Poultry", fmtPHP(focus.livestock_damages)],
+//           ["Agricultural Damages", fmtPHP(focus.agricultural_damages)],
+//           ["Power Supply Damages", fmtPHP(focus.power_supply_damages)],
+//         ],
+//         columnStyles: { 0: { fontStyle: "bold", cellWidth: 140 } },
+//       });
+//     }
 
-  // =========================================================
-  // Sheet 7: Nearest Facilities (only when a routing search is done)
-  // =========================================================
-  if (nearest?.results?.length) {
-    const near = createSheet(
-      workbook,
-      "Nearest Facilities",
-      [8, 40, 24, 14, 16, 40],
-      "landscape",
-    );
-    const o = nearest.origin;
-    addTitle(
-      near,
-      "Nearest Facilities by Road",
-      `From ${o.lat.toFixed(5)}, ${o.lng.toFixed(5)}${
-        nearest.originBarangay ? ` · Barangay ${nearest.originBarangay.name}` : ""
-      } · Generated ${generated}`,
-    );
-    if (nearest.originBarangay) {
-      addKeyValueRow(
-        near,
-        "Origin Flood Susceptibility",
-        nearest.originBarangay.risk || "N/A",
-      );
-      near.addRow([]);
-    }
-    addHeaderRow(near, [
-      "Rank",
-      "Facility",
-      "Type",
-      "Distance (km)",
-      "Travel Time (min)",
-      "Address / Location",
-    ]);
-    nearest.results.forEach((item, i) => {
-      const f = item.facility;
-      const isEvac = Boolean(f._evac) || f.type === EVACUATION_CENTER_TYPE;
-      const row = near.addRow([
-        i + 1,
-        f.name,
-        isEvac ? EVACUATION_CENTER_TYPE : f.type || "N/A",
-        item.distanceMeters / 1000,
-        Math.round(item.durationSeconds / 60),
-        isEvac
-          ? f._evac?.location || "N/A"
-          : [f.addr_street, f.addr_city].filter(Boolean).join(", ") || "N/A",
-      ]);
-      styleRow(row);
-      row.getCell(4).numFmt = DECIMAL_FORMAT;
-      row.getCell(5).numFmt = COUNT_FORMAT;
-    });
-  }
+//     doc.addPage("a4", "portrait");
+//     heading(`Completed Flood Drainage Projects (${projects.length})`, 48);
+//     doc.setFont("helvetica", "italic");
+//     doc.setFontSize(9);
+//     doc.text(
+//       focus ? `As of ${eventDateLabel(focus)}` : "As of the latest flood event",
+//       40,
+//       62,
+//     );
+//     autoTable(doc, {
+//       ...base,
+//       startY: 70,
+//       head: [["No.", "Project Name", "Category", "Completion Date"]],
+//       body: projects.length
+//         ? projects.map((p, i) => [
+//             i + 1,
+//             p.project_name,
+//             p.category || "N/A",
+//             p.completion_date,
+//           ])
+//         : [["", "No completed projects found.", "", ""]],
+//     });
+//   } catch (err) {
+//     console.warn("Flood inventory skipped in PDF:", err.message);
+//   }
 
-  const suffix = (selectedEvent || "overall").replace(/[^a-z0-9_-]/gi, "_");
-  await downloadWorkbook(workbook, `flood_map_report_${suffix}.xlsx`);
-}
+//   // Footer on every page
+//   const pages = doc.getNumberOfPages();
+//   for (let i = 1; i <= pages; i++) {
+//     doc.setPage(i);
+//     doc.setFont("helvetica", "normal");
+//     doc.setFontSize(8);
+//     const h = doc.internal.pageSize.getHeight();
+//     const w = doc.internal.pageSize.getWidth();
+//     doc.text("ABENIDA", 40, h - 20);
+//     doc.text(`Page ${i} of ${pages}`, w - 40, h - 20, { align: "right" });
+//   }
+
+//   doc.save(
+//     `flood_map_report_${(selectedEvent || "overall").replace(/[^a-z0-9_-]/gi, "_")}.pdf`,
+//   );
+// }
 
 function useBarangayExplanation(barangay, model, event) {
   const [factors, setFactors] = useState(barangay?.top_factors || []);
@@ -4774,8 +5006,7 @@ function FactorsList({ factors, loading, error }) {
           <div key={i} className="text-xs">
             <div className="flex justify-between items-baseline mb-0.5 gap-2">
               <span className="font-medium truncate" title={info.label}>
-
-```jsx
+                ```jsx
                 {info.label}
               </span>
               <span
@@ -5909,6 +6140,7 @@ function FloodMap() {
   const [availableEvents, setAvailableEvents] = useState(["overall"]);
   const [simulationOverride, setSimulationOverride] = useState(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
 
   const [fsiMapMode, setFsiMapMode] = useState("none");
   const showRaster = rasterVisible || fsiMapMode === "susceptibility";
@@ -5921,6 +6153,8 @@ function FloodMap() {
     loading: false,
     error: null,
   });
+
+
 
   const [selection, setSelection] = useState({
     mode: "idle",
@@ -6125,11 +6359,6 @@ function FloodMap() {
 
   const handleLayerToggle = useCallback((key) => {
     setActiveQGISLayers((prev) => (prev.includes(key) ? [] : [key]));
-  }, []);
-
-  // NEW: FSI / Susceptibility map toggle
-  const handleFsiMapModeChange = useCallback((mode) => {
-    setFsiMapMode(mode);
   }, []);
 
   const handleQGISLoadError = useCallback((key, msg) => {
@@ -6407,7 +6636,7 @@ function FloodMap() {
   const isLoadingBarangays =
     mapMode === "barangay" && (!barangayData || fsiStatus !== null);
 
-  // ---- Excel report: barangays, facilities, evacuation centers + current selection ----
+  // ---- Excel report ----
   const handleExportReport = useCallback(async () => {
     if (!barangayData) return;
     setIsExporting(true);
@@ -6457,6 +6686,44 @@ function FloodMap() {
     selection,
   ]);
 
+  // ---- PDF report (must come AFTER the values it depends on) ----
+  const handleExportPdf = useCallback(async () => {
+    if (!barangayData) return;
+    setIsExportingPdf(true);
+    try {
+      await exportMapReportPdf({
+        barangayData,
+        facilities,
+        evacuationCenters,
+        selectedEvent,
+        selectedBarangay: mapMode === "barangay" ? selectedBarangay : null,
+        facilitiesInBarangay: facilitiesInSelectedBarangay,
+        nearest:
+          mapMode === "marker" &&
+          selection.mode === "done" &&
+          selection.origin &&
+          selection.results?.length
+            ? { results: selection.results, origin: selection.origin }
+            : null,
+      });
+      toast.success("PDF report downloaded");
+    } catch (error) {
+      console.error(error);
+      toast.error("Report Failed", { description: error.message });
+    } finally {
+      setIsExportingPdf(false);
+    }
+  }, [
+    barangayData,
+    facilities,
+    evacuationCenters,
+    selectedEvent,
+    mapMode,
+    selectedBarangay,
+    facilitiesInSelectedBarangay,
+    selection,
+  ]);
+
   const sidebarOpenNow = isDesktop ? sidebarOpen : drawerOpen;
   const showPeek = !isDesktop && !drawerOpen;
 
@@ -6499,22 +6766,38 @@ function FloodMap() {
         </div>
       </div>
 
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        onClick={handleExportReport}
-        disabled={isExporting || !barangayData}
-        title="Download a printable Excel report of the map data"
-        className="w-full gap-2"
-      >
-        {isExporting ? (
-          <Loader2 className="h-4 w-4 animate-spin" />
-        ) : (
-          <FileSpreadsheet className="h-4 w-4 text-green-600" />
-        )}
-        Download Excel Report
-      </Button>
+      <div className="grid grid-cols-2 gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={handleExportReport}
+          disabled={isExporting || !barangayData}
+          className="gap-2"
+        >
+          {isExporting ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : (
+            <FileSpreadsheet className="h-4 w-4 text-green-600" />
+          )}
+          Excel
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={handleExportPdf}
+          disabled={isExportingPdf || !barangayData}
+          className="gap-2"
+        >
+          {isExportingPdf ? (
+            <Loader2 className="h-4 w-4 animate-spin" />
+          ) : (
+            <FileText className="h-4 w-4 text-red-600" />
+          )}
+          PDF
+        </Button>
+      </div>
 
       <FacilityDetailsPanel
         selection={selection}
